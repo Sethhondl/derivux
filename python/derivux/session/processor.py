@@ -6,19 +6,424 @@ simpler design where:
 1. Tools are registered globally
 2. Permissions control access (not per-agent tool lists)
 3. The processor just orchestrates SDK calls and tool execution
+
+Enhanced Features (inspired by OpenCode):
+- Doom loop detection: Detects when Claude is stuck repeating the same tool call
+- Intelligent compaction: Summarizes long conversations to preserve context
 """
 
 import asyncio
+import hashlib
+import json
 import os
+import re
 import shutil
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple, Union
 
-from ..config.markdown import AgentDefinition
+from ..agent import Agent, AgentConfig
 from ..permission import Permission
 from ..tool import Tool
 from ..tool.builtin import register_builtin_tools, ToolNames
 from ..logger import get_logger
+
+
+# ==============================================================================
+# Context Preservation Constants (inspired by OpenCode's two-tier approach)
+# ==============================================================================
+
+# Token budget to protect recent tool outputs from pruning
+# Tool outputs within this budget are kept intact; older ones get pruned
+PRUNE_PROTECT_TOKENS = 40_000
+
+# Placeholder text for pruned tool outputs
+# This preserves conversation structure (Claude knows a tool was called)
+# while dramatically reducing token count
+PRUNE_PLACEHOLDER = "[Old tool result content cleared]"
+
+# Approximate characters per token for estimation
+CHARS_PER_TOKEN = 4
+
+# Maximum tokens allowed for context injection into system prompt
+# This leaves room for the agent's system prompt and user's message
+# Claude's context window is 200k, but we want to be conservative
+CONTEXT_INJECTION_LIMIT = 60_000
+
+# Truncation notice appended when context is trimmed
+TRUNCATION_NOTICE = (
+    "\n\n[Note: Earlier messages were truncated to fit context window. "
+    "The most recent messages are preserved.]"
+)
+
+# ==============================================================================
+# Compaction Constants (inspired by OpenCode's context management)
+# ==============================================================================
+
+# Token threshold at which to trigger compaction
+# Claude's context window is ~200k, but we trigger early to leave room
+COMPACTION_TOKEN_THRESHOLD = 150_000
+
+# Target token count after compaction
+# We preserve recent messages up to this limit
+COMPACTION_TARGET_TOKENS = 80_000
+
+# Minimum message count before considering compaction
+# Don't compact very short conversations
+COMPACTION_MIN_MESSAGES = 10
+
+
+# ==============================================================================
+# Doom Loop Detection Constants (inspired by OpenCode)
+# ==============================================================================
+
+# Number of identical tool calls that triggers doom loop detection
+DOOM_LOOP_THRESHOLD = 3
+
+# Maximum number of recent tool calls to track
+DOOM_LOOP_HISTORY_SIZE = 10
+
+
+class DoomLoopAction:
+    """Actions the user can take when a doom loop is detected."""
+    RETRY = "retry"       # Try the tool call again
+    SKIP = "skip"         # Skip this tool call and continue
+    STOP = "stop"         # Stop the conversation
+    MODIFY = "modify"     # Let user modify the arguments
+
+
+class DoomLoopState:
+    """Tracks tool call history for doom loop detection.
+
+    This class maintains a rolling history of recent tool calls, hashing
+    each call (name + serialized args) to detect repetition.
+
+    Example:
+        state = DoomLoopState()
+        is_loop = state.record_tool_call("matlab_execute", {"code": "x=1"})
+        if is_loop:
+            # Handle doom loop
+    """
+
+    def __init__(self, threshold: int = DOOM_LOOP_THRESHOLD):
+        """Initialize doom loop state.
+
+        Args:
+            threshold: Number of identical calls before triggering detection
+        """
+        self._history: List[str] = []  # List of tool call hashes
+        self._threshold = threshold
+        self._last_tool_name: str = ""
+        self._last_tool_args: Dict = {}
+
+    def record_tool_call(self, tool_name: str, tool_args: Dict) -> bool:
+        """Record a tool call and check for doom loop.
+
+        Args:
+            tool_name: Name of the tool being called
+            tool_args: Arguments passed to the tool
+
+        Returns:
+            True if a doom loop is detected (last N calls are identical)
+        """
+        # Create hash of tool call
+        call_hash = self._hash_tool_call(tool_name, tool_args)
+
+        # Store for potential user inspection
+        self._last_tool_name = tool_name
+        self._last_tool_args = tool_args
+
+        # Add to history
+        self._history.append(call_hash)
+
+        # Trim history to max size
+        if len(self._history) > DOOM_LOOP_HISTORY_SIZE:
+            self._history = self._history[-DOOM_LOOP_HISTORY_SIZE:]
+
+        # Check for doom loop
+        if len(self._history) >= self._threshold:
+            recent = self._history[-self._threshold:]
+            if len(set(recent)) == 1:  # All identical
+                return True
+
+        return False
+
+    def _hash_tool_call(self, tool_name: str, tool_args: Dict) -> str:
+        """Create a hash of a tool call for comparison.
+
+        Args:
+            tool_name: Name of the tool
+            tool_args: Arguments passed to the tool
+
+        Returns:
+            SHA256 hash of the tool call
+        """
+        # Serialize args in a deterministic way
+        try:
+            args_str = json.dumps(tool_args, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            args_str = str(tool_args)
+
+        content = f"{tool_name}:{args_str}"
+        return hashlib.sha256(content.encode()).hexdigest()[:16]
+
+    def get_last_tool_info(self) -> Tuple[str, Dict]:
+        """Get information about the last tool call.
+
+        Returns:
+            Tuple of (tool_name, tool_args)
+        """
+        return self._last_tool_name, self._last_tool_args
+
+    def clear(self) -> None:
+        """Clear the tool call history."""
+        self._history.clear()
+        self._last_tool_name = ""
+        self._last_tool_args = {}
+
+    def get_repetition_count(self) -> int:
+        """Get the current count of identical consecutive calls.
+
+        Returns:
+            Number of identical calls at the end of history
+        """
+        if not self._history:
+            return 0
+
+        last_hash = self._history[-1]
+        count = 0
+        for h in reversed(self._history):
+            if h == last_hash:
+                count += 1
+            else:
+                break
+        return count
+
+
+def _estimate_tokens(text: str) -> int:
+    """Estimate token count from text length.
+
+    Uses a simple character-based heuristic. For production use,
+    consider using tiktoken or the Anthropic tokenizer.
+
+    Args:
+        text: Text to estimate tokens for
+
+    Returns:
+        Estimated token count
+    """
+    if not text:
+        return 0
+    return len(text) // CHARS_PER_TOKEN
+
+
+def _estimate_message_tokens(message: Dict[str, Any]) -> int:
+    """Estimate tokens for a single message.
+
+    Args:
+        message: Message dict with 'role' and 'content'
+
+    Returns:
+        Estimated token count
+    """
+    content = message.get('content', '')
+    if isinstance(content, str):
+        return _estimate_tokens(content)
+    elif isinstance(content, list):
+        # Content blocks (text, tool_use, tool_result, etc.)
+        total = 0
+        for block in content:
+            if isinstance(block, dict):
+                if 'text' in block:
+                    total += _estimate_tokens(block['text'])
+                elif 'content' in block:
+                    total += _estimate_tokens(str(block['content']))
+            elif isinstance(block, str):
+                total += _estimate_tokens(block)
+        return total
+    return 0
+
+
+def _prune_tool_output(content: str) -> str:
+    """Replace tool output content with placeholder.
+
+    Handles tool output markers like [Using tool: ...] and their results.
+
+    Args:
+        content: Original message content
+
+    Returns:
+        Content with tool outputs replaced by placeholder
+    """
+    # If content contains tool result patterns, replace them
+    # This handles the format used in _run_sdk_async where tool use
+    # is marked as [Using tool: name]
+    import re
+
+    # Pattern for tool outputs that follow [Using tool: ...] markers
+    # Keep the tool name marker but clear any following output until next marker
+    pattern = r'(\[Using tool: [^\]]+\])([^\[]*)'
+
+    def replacer(match):
+        tool_marker = match.group(1)
+        output = match.group(2)
+        if output.strip():
+            return f"{tool_marker}\n{PRUNE_PLACEHOLDER}\n"
+        return tool_marker
+
+    return re.sub(pattern, replacer, content)
+
+
+def format_messages_for_model(
+    messages: List[Dict[str, Any]],
+    prune_old_tools: bool = True
+) -> List[Dict[str, Any]]:
+    """Convert TabState messages to model format with optional tool output pruning.
+
+    This implements OpenCode's "Tier 1" context preservation strategy:
+    - Preserve message structure and conversation flow
+    - Replace old tool outputs with placeholder text
+    - Protect recent tool outputs (within PRUNE_PROTECT_TOKENS budget)
+
+    The key insight is that Claude benefits from knowing a tool was called,
+    even if the actual output is no longer available. This preserves semantic
+    meaning while dramatically reducing context size.
+
+    Args:
+        messages: Raw messages from TabState (list of dicts with 'role', 'content')
+        prune_old_tools: If True, replace old tool outputs with placeholder
+
+    Returns:
+        Messages formatted for Claude API / system prompt injection
+    """
+    if not messages:
+        return []
+
+    result = []
+    protected_tokens = 0
+    prune_threshold_reached = False
+
+    # Process messages in reverse to protect recent ones
+    # We'll reverse back at the end
+    messages_with_prune_flag = []
+
+    for msg in reversed(messages):
+        tokens = _estimate_message_tokens(msg)
+        should_prune = False
+
+        if prune_old_tools and msg.get('role') == 'assistant':
+            content = msg.get('content', '')
+            # Check if this message likely contains tool outputs
+            has_tool_output = '[Using tool:' in content if isinstance(content, str) else False
+
+            if has_tool_output:
+                if prune_threshold_reached:
+                    should_prune = True
+                else:
+                    protected_tokens += tokens
+                    if protected_tokens > PRUNE_PROTECT_TOKENS:
+                        prune_threshold_reached = True
+
+        messages_with_prune_flag.append((msg, should_prune))
+
+    # Reverse back to original order and build result
+    for msg, should_prune in reversed(messages_with_prune_flag):
+        role = msg.get('role', 'user')
+        content = msg.get('content', '')
+
+        if should_prune and isinstance(content, str):
+            content = _prune_tool_output(content)
+
+        result.append({
+            "role": role,
+            "content": content
+        })
+
+    return result
+
+
+def format_messages_as_context(messages: List[Dict[str, Any]]) -> str:
+    """Format messages as readable context text for system prompt injection.
+
+    This is used when injecting conversation history into a new agent's
+    system prompt. The format is designed to be clear and scannable.
+
+    Args:
+        messages: Formatted messages from format_messages_for_model()
+
+    Returns:
+        Human-readable context string
+    """
+    if not messages:
+        return ""
+
+    lines = []
+    for msg in messages:
+        role = msg.get('role', 'unknown')
+        content = msg.get('content', '')
+
+        if role == 'user':
+            lines.append(f"**User:** {content}")
+        elif role == 'assistant':
+            # Truncate very long assistant messages for readability
+            if len(content) > 2000:
+                content = content[:2000] + "... [truncated]"
+            lines.append(f"**Assistant:** {content}")
+
+    return "\n\n".join(lines)
+
+
+def truncate_context_if_needed(
+    messages: List[Dict[str, Any]],
+    max_tokens: int = CONTEXT_INJECTION_LIMIT,
+    logger=None
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Truncate messages if they exceed the token limit.
+
+    This implements "Tier 2" of OpenCode's context management:
+    when messages are too large even after pruning, we drop older
+    messages while preserving the most recent ones.
+
+    A full implementation would use Claude to summarize dropped messages,
+    but for now we simply truncate with a notice.
+
+    Args:
+        messages: Messages to potentially truncate
+        max_tokens: Maximum token budget
+        logger: Optional logger for diagnostics
+
+    Returns:
+        Tuple of (truncated_messages, was_truncated)
+    """
+    if not messages:
+        return [], False
+
+    # Estimate total tokens
+    total_tokens = sum(_estimate_message_tokens(m) for m in messages)
+
+    if total_tokens <= max_tokens:
+        return messages, False
+
+    # Need to truncate - keep most recent messages
+    # Start from the end and work backwards
+    kept_messages = []
+    kept_tokens = 0
+
+    for msg in reversed(messages):
+        msg_tokens = _estimate_message_tokens(msg)
+        if kept_tokens + msg_tokens > max_tokens * 0.9:  # Leave 10% buffer
+            break
+        kept_messages.insert(0, msg)
+        kept_tokens += msg_tokens
+
+    if logger:
+        logger.info("SessionProcessor", "context_truncated", {
+            "original_messages": len(messages),
+            "kept_messages": len(kept_messages),
+            "original_tokens": total_tokens,
+            "kept_tokens": kept_tokens,
+        })
+
+    return kept_messages, True
 
 
 # Try to import the Claude SDK
@@ -34,6 +439,31 @@ except ImportError:
     ClaudeSDKClient = None
     ClaudeAgentOptions = None
     create_sdk_mcp_server = None
+
+
+class _ToolDefWrapper:
+    """Wrapper to make tool schema dicts compatible with Claude SDK.
+
+    The Claude SDK's create_sdk_mcp_server expects tool definitions with
+    a .name attribute, but our to_schema() returns plain dicts. This wrapper
+    provides attribute access to dict keys.
+
+    Example:
+        schema = {"name": "matlab_execute", "description": "..."}
+        wrapper = _ToolDefWrapper(schema)
+        print(wrapper.name)  # "matlab_execute"
+    """
+
+    def __init__(self, schema: Dict[str, Any]):
+        self._schema = schema
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith('_'):
+            raise AttributeError(name)
+        try:
+            return self._schema[name]
+        except KeyError:
+            raise AttributeError(f"'{type(self).__name__}' has no attribute '{name}'")
 
 
 def find_claude_cli() -> Optional[str]:
@@ -103,22 +533,46 @@ class SessionProcessor:
         self._logger = get_logger()
         self._model = model or "claude-sonnet-4-5"
         self._client: Optional[ClaudeSDKClient] = None
-        self._current_agent: Optional[AgentDefinition] = None
+        # Store agent NAME (string reference), not object
+        # This prevents serialization issues across MATLAB/Python boundary
+        self._current_agent_name: Optional[str] = None
         self._mcp_server = None
         self._session_id: Optional[str] = None
         self._turn_count = 0
 
+        # Doom loop detection state
+        self._doom_loop_state = DoomLoopState()
+        self._doom_loop_callback: Optional[Callable[[str, Dict], str]] = None
+
         # Ensure tools are registered
         register_builtin_tools()
 
-    async def start(self, agent: AgentDefinition) -> None:
+    async def start(
+        self,
+        agent_name: str,
+        conversation_messages: Optional[List[Dict[str, Any]]] = None
+    ) -> None:
         """Start a session with a specific agent.
 
+        This method supports context preservation across agent switches by
+        accepting an optional conversation history. When provided, the history
+        is formatted and injected into the system prompt, allowing the new
+        agent to continue the conversation with full context.
+
+        The context injection uses OpenCode's two-tier strategy:
+        1. Recent tool outputs are preserved intact
+        2. Older tool outputs are replaced with placeholders
+        3. Conversation structure is always maintained
+
         Args:
-            agent: Agent definition to use
+            agent_name: Name of the agent to use (string reference).
+                The actual AgentConfig is looked up from the registry.
+            conversation_messages: Optional message history from TabState.
+                When provided, this history is formatted and included in
+                the system prompt to preserve context across agent switches.
 
         Raises:
-            RuntimeError: If SDK not available or CLI not found
+            RuntimeError: If SDK not available, CLI not found, or agent not found
         """
         if not SDK_AVAILABLE:
             raise RuntimeError("Claude Agent SDK not available")
@@ -129,8 +583,14 @@ class SessionProcessor:
                 "Claude CLI not found. Install with: npm install -g @anthropic-ai/claude-code"
             )
 
-        self._current_agent = agent
-        Permission.set_current_agent(agent.name)
+        # Look up agent from registry
+        agent = Agent.get(agent_name)
+        if not agent:
+            raise RuntimeError(f"Agent not found: {agent_name}")
+
+        # Store agent NAME (string), not the object
+        self._current_agent_name = agent_name
+        Permission.set_current_agent(agent_name)
 
         # Build MCP server with MATLAB/Simulink tools
         self._mcp_server = self._create_mcp_server()
@@ -138,9 +598,50 @@ class SessionProcessor:
         # Get allowed tools based on permissions
         allowed_tools = self._get_allowed_tools()
 
+        # Build system prompt with optional conversation context
+        system_prompt = agent.system_prompt
+
+        if conversation_messages:
+            # Step 1: Format messages with tool output pruning (Tier 1)
+            formatted = format_messages_for_model(
+                conversation_messages,
+                prune_old_tools=True
+            )
+
+            # Step 2: Truncate if still too large (Tier 2)
+            formatted, was_truncated = truncate_context_if_needed(
+                formatted,
+                max_tokens=CONTEXT_INJECTION_LIMIT,
+                logger=self._logger
+            )
+
+            context_text = format_messages_as_context(formatted)
+
+            if context_text:
+                # Add truncation notice if messages were dropped
+                truncation_suffix = TRUNCATION_NOTICE if was_truncated else ""
+
+                system_prompt = (
+                    f"{agent.system_prompt}\n\n"
+                    f"## Previous Conversation\n"
+                    f"You are continuing a conversation that was started with a different agent. "
+                    f"Here's what was discussed:\n\n"
+                    f"{context_text}{truncation_suffix}\n\n"
+                    f"Continue from where the conversation left off. The user's next message "
+                    f"will be their current request."
+                )
+
+                self._logger.info("SessionProcessor", "context_injected", {
+                    "agent": agent_name,
+                    "message_count": len(conversation_messages),
+                    "formatted_count": len(formatted),
+                    "context_chars": len(context_text),
+                    "was_truncated": was_truncated,
+                })
+
         # Build options
         options = ClaudeAgentOptions(
-            system_prompt=agent.system_prompt,
+            system_prompt=system_prompt,
             mcp_servers={"matlab": self._mcp_server},
             allowed_tools=allowed_tools,
             permission_mode='acceptEdits',
@@ -150,13 +651,15 @@ class SessionProcessor:
         if self._model:
             options.model = self._model
 
-        if agent.thinking_budget:
-            options.thinking_budget = agent.thinking_budget
+        thinking_budget = agent.thinking_budget
+        if thinking_budget:
+            options.thinking_budget = thinking_budget
 
         self._logger.info("SessionProcessor", "starting", {
-            "agent": agent.name,
+            "agent": agent_name,
             "model": self._model,
             "tools_count": len(allowed_tools),
+            "has_context": conversation_messages is not None and len(conversation_messages) > 0,
         })
 
         # Start client
@@ -164,10 +667,16 @@ class SessionProcessor:
         await self._client.__aenter__()
 
     async def stop(self) -> None:
-        """Stop the current session."""
+        """Stop the current session.
+
+        Handles the async cancel scope mismatch error that occurs when
+        stop() is called from a different task than start(). This is common
+        during agent switching where the new agent's task calls stop() on
+        the previous session.
+        """
         if self._client:
             self._logger.info("SessionProcessor", "stopping", {
-                "agent": self._current_agent.name if self._current_agent else "",
+                "agent": self._current_agent_name or "unknown",
                 "turns": self._turn_count,
             })
             try:
@@ -176,9 +685,21 @@ class SessionProcessor:
                     self._client.__aexit__(None, None, None),
                     timeout=5.0
                 )
+            except RuntimeError as e:
+                # Handle cancel scope mismatch from different async tasks
+                # This occurs when stop() is called from a different task than start()
+                if "cancel scope" in str(e).lower():
+                    self._logger.warn("SessionProcessor", "stop_cancel_scope_mismatch", {
+                        "error": str(e),
+                        "agent": self._current_agent_name or "unknown",
+                    })
+                else:
+                    self._logger.warn("SessionProcessor", "stop_runtime_error", {
+                        "error": str(e),
+                    })
             except asyncio.TimeoutError:
                 self._logger.warn("SessionProcessor", "stop_timeout", {
-                    "agent": self._current_agent.name if self._current_agent else "",
+                    "agent": self._current_agent_name or "unknown",
                 })
             except Exception as e:
                 self._logger.warn("SessionProcessor", "stop_error", {
@@ -187,7 +708,7 @@ class SessionProcessor:
             finally:
                 # Always clean up state, even if __aexit__ fails
                 self._client = None
-                self._current_agent = None
+                self._current_agent_name = None
                 self._turn_count = 0
 
     async def query(self, prompt: str) -> AsyncIterator[Dict[str, Any]]:
@@ -200,20 +721,32 @@ class SessionProcessor:
             Content dicts:
             - {"type": "text", "text": "..."}
             - {"type": "image", "source": {...}}
-            - {"type": "tool_use", "name": "..."}
+            - {"type": "tool_use", "name": "...", "args": {...}}
+            - {"type": "options", "options": [...], "style": "buttons"}
+            - {"type": "doom_loop", "tool_name": "...", "args": {...}, "count": N}
         """
         if not self._client:
             raise RuntimeError("Session not started. Call start() first.")
 
         await self._client.query(prompt)
 
+        # Accumulate text to check for inline options at the end
+        accumulated_text = ""
+
+        # Track if we should skip the rest due to doom loop stop action
+        doom_loop_stopped = False
+
         async for message in self._client.receive_response():
+            if doom_loop_stopped:
+                continue
+
             msg_type = type(message).__name__
 
             if msg_type == 'AssistantMessage':
                 if hasattr(message, 'content'):
                     for block in message.content:
                         if hasattr(block, 'text'):
+                            accumulated_text += block.text
                             yield {"type": "text", "text": block.text}
                         elif hasattr(block, 'type') and block.type == 'image':
                             yield {
@@ -221,7 +754,51 @@ class SessionProcessor:
                                 "source": block.source if hasattr(block, 'source') else {}
                             }
                         elif hasattr(block, 'name'):
-                            yield {"type": "tool_use", "name": block.name}
+                            # Check for doom loop on tool_use blocks
+                            tool_name = block.name
+                            tool_args = block.input if hasattr(block, 'input') else {}
+
+                            is_doom_loop = self._doom_loop_state.record_tool_call(
+                                tool_name, tool_args
+                            )
+
+                            if is_doom_loop:
+                                # Yield doom loop notification
+                                count = self._doom_loop_state.get_repetition_count()
+                                yield {
+                                    "type": "doom_loop",
+                                    "tool_name": tool_name,
+                                    "args": tool_args,
+                                    "count": count,
+                                    "message": f"Claude has called '{tool_name}' {count} times with identical arguments. This may indicate it's stuck.",
+                                }
+
+                                # Log the doom loop
+                                self._logger.warn("SessionProcessor", "doom_loop_detected", {
+                                    "tool_name": tool_name,
+                                    "repetition_count": count,
+                                    "agent": self._current_agent_name or "unknown",
+                                })
+
+                                # If callback is set, get user action
+                                if self._doom_loop_callback:
+                                    action = self._doom_loop_callback(tool_name, tool_args)
+                                    if action == DoomLoopAction.STOP:
+                                        doom_loop_stopped = True
+                                        yield {
+                                            "type": "text",
+                                            "text": "\n\n_[Conversation stopped due to detected loop]_"
+                                        }
+                                        continue
+                                    elif action == DoomLoopAction.SKIP:
+                                        # Clear loop state and skip this tool
+                                        self._doom_loop_state.clear()
+                                        continue
+                                    elif action == DoomLoopAction.RETRY:
+                                        # Clear loop state but continue with tool
+                                        self._doom_loop_state.clear()
+
+                            yield {"type": "tool_use", "name": tool_name, "args": tool_args}
 
             elif msg_type in ('ToolResult', 'McpToolResult', 'McpToolResultMessage'):
                 if hasattr(message, 'content'):
@@ -241,6 +818,16 @@ class SessionProcessor:
             elif msg_type == 'ResultMessage':
                 if hasattr(message, 'session_id'):
                     self._session_id = message.session_id
+
+        # After all content is received, check for inline options
+        if accumulated_text:
+            _, options_data = self._extract_options(accumulated_text)
+            if options_data and options_data.get('options'):
+                yield {
+                    "type": "options",
+                    "options": options_data['options'],
+                    "style": options_data.get('style', 'buttons')
+                }
 
         self._turn_count += 1
 
@@ -271,14 +858,74 @@ class SessionProcessor:
         result['session_id'] = self._session_id
         return result
 
+    def _extract_options(self, text: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Extract [OPTIONS] block from AI text.
+
+        Parses markdown syntax like:
+        [OPTIONS]
+        - **Label** - Description
+        - **Another** - More info
+        [/OPTIONS]
+
+        Args:
+            text: Raw AI response text
+
+        Returns:
+            Tuple of (cleaned_text, options_dict or None)
+            options_dict has keys: 'options' (list), 'style' (str)
+        """
+        pattern = r'\[OPTIONS\](.*?)\[/OPTIONS\]'
+        match = re.search(pattern, text, re.DOTALL)
+        if not match:
+            return text, None
+
+        # Parse markdown list items: - **Label** - Description
+        options = []
+        for line in match.group(1).strip().split('\n'):
+            line = line.strip()
+            if line.startswith('- '):
+                # Parse: - **Label** - Description
+                # First, extract the content after "- "
+                content = line[2:]
+                # Try to parse: **Label** - Description
+                label_match = re.match(r'\*\*([^*]+)\*\*(?:\s*[-–—]\s*(.*))?', content)
+                if label_match:
+                    label = label_match.group(1).strip()
+                    desc = label_match.group(2).strip() if label_match.group(2) else ''
+                else:
+                    # Fallback: just use the whole thing as label
+                    parts = content.split(' - ', 1)
+                    label = parts[0].strip('*').strip()
+                    desc = parts[1] if len(parts) > 1 else ''
+
+                options.append({
+                    'id': re.sub(r'[^a-z0-9_]', '_', label.lower()),
+                    'label': label,
+                    'description': desc
+                })
+
+        # Remove the OPTIONS block from text
+        cleaned = text[:match.start()] + text[match.end():]
+        return cleaned.strip(), {'options': options, 'style': 'buttons'}
+
     def _create_mcp_server(self):
         """Create MCP server with MATLAB/Simulink tools."""
-        # Import existing tools
-        from ..matlab_tools import MATLAB_TOOLS
-        from ..simulink_tools import SIMULINK_TOOLS
-        from ..file_tools import FILE_TOOLS
+        # Import new tool classes
+        from ..matlab import get_all_matlab_tools
+        from ..simulink import get_all_simulink_tools
 
-        all_tools = MATLAB_TOOLS + SIMULINK_TOOLS + FILE_TOOLS
+        # Get all tool classes
+        tool_classes = get_all_matlab_tools() + get_all_simulink_tools()
+
+        # Convert tool classes to SDK-compatible tool definitions
+        # The SDK expects objects with .name attribute, not plain dicts
+        all_tools = []
+        for tool_class in tool_classes:
+            tool_instance = tool_class()
+            schema = tool_instance.to_schema()
+            # Wrap dict in a simple object with .name attribute
+            tool_def = _ToolDefWrapper(schema)
+            all_tools.append(tool_def)
 
         return create_sdk_mcp_server(
             name="matlab",
@@ -310,9 +957,20 @@ class SessionProcessor:
         return allowed
 
     @property
-    def current_agent(self) -> Optional[AgentDefinition]:
-        """Get the current agent definition."""
-        return self._current_agent
+    def current_agent(self) -> Optional[AgentConfig]:
+        """Get the current agent configuration.
+
+        This performs a registry lookup. For repeated access,
+        store the result: agent = processor.current_agent
+        """
+        if self._current_agent_name:
+            return Agent.get(self._current_agent_name)
+        return None
+
+    @property
+    def current_agent_name(self) -> Optional[str]:
+        """Get the current agent name (string reference)."""
+        return self._current_agent_name
 
     @property
     def session_id(self) -> Optional[str]:
@@ -336,3 +994,325 @@ class SessionProcessor:
             model: Claude model ID
         """
         self._model = model
+
+    # =========================================================================
+    # Doom Loop Detection API
+    # =========================================================================
+
+    def set_doom_loop_callback(
+        self,
+        callback: Optional[Callable[[str, Dict], str]]
+    ) -> None:
+        """Set the callback for doom loop detection.
+
+        The callback is called when a doom loop is detected. It receives
+        the tool name and arguments, and should return one of:
+        - DoomLoopAction.RETRY: Clear loop state and retry the tool
+        - DoomLoopAction.SKIP: Skip this tool call and continue
+        - DoomLoopAction.STOP: Stop the conversation
+
+        If no callback is set, doom loops are detected and yielded as
+        content but the conversation continues.
+
+        Args:
+            callback: Function(tool_name, tool_args) -> action string
+        """
+        self._doom_loop_callback = callback
+
+    def clear_doom_loop_state(self) -> None:
+        """Clear the doom loop detection state.
+
+        Call this when starting a new conversation or after user
+        intervention to reset the tool call history.
+        """
+        self._doom_loop_state.clear()
+
+    def get_doom_loop_info(self) -> Dict[str, Any]:
+        """Get current doom loop detection state.
+
+        Returns:
+            Dict with 'repetition_count', 'last_tool_name', 'last_tool_args'
+        """
+        tool_name, tool_args = self._doom_loop_state.get_last_tool_info()
+        return {
+            "repetition_count": self._doom_loop_state.get_repetition_count(),
+            "last_tool_name": tool_name,
+            "last_tool_args": tool_args,
+        }
+
+    # =========================================================================
+    # Context Compaction API
+    # =========================================================================
+
+    async def maybe_compact(
+        self,
+        messages: List[Dict[str, Any]],
+        force: bool = False
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """Check if compaction is needed and perform it if so.
+
+        This implements OpenCode's intelligent context management:
+        1. Estimate total tokens in message history
+        2. If above threshold, trigger compaction
+        3. Preserve recent messages, summarize older ones
+        4. Insert summary as first message
+
+        Args:
+            messages: Full message history
+            force: Force compaction even if under threshold
+
+        Returns:
+            Tuple of (possibly_compacted_messages, was_compacted)
+        """
+        if not messages:
+            return messages, False
+
+        # Don't compact very short conversations
+        if len(messages) < COMPACTION_MIN_MESSAGES and not force:
+            return messages, False
+
+        # Estimate total tokens
+        total_tokens = sum(_estimate_message_tokens(m) for m in messages)
+
+        # Check if compaction is needed
+        if total_tokens < COMPACTION_TOKEN_THRESHOLD and not force:
+            return messages, False
+
+        self._logger.info("SessionProcessor", "compaction_triggered", {
+            "total_tokens": total_tokens,
+            "message_count": len(messages),
+            "threshold": COMPACTION_TOKEN_THRESHOLD,
+            "forced": force,
+        })
+
+        try:
+            compacted = await self._perform_compaction(messages)
+            return compacted, True
+        except Exception as e:
+            self._logger.error("SessionProcessor", "compaction_failed", {
+                "error": str(e),
+            })
+            # On failure, fall back to simple truncation
+            return self._simple_truncation(messages), True
+
+    async def _perform_compaction(
+        self,
+        messages: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Perform intelligent compaction using the compaction agent.
+
+        Args:
+            messages: Full message history
+
+        Returns:
+            Compacted messages with summary prepended
+        """
+        # Import here to avoid circular imports
+        from ..agent import get_compaction_agent
+
+        # Calculate how many recent messages to preserve
+        preserved_tokens = 0
+        preserve_count = 0
+        for msg in reversed(messages):
+            msg_tokens = _estimate_message_tokens(msg)
+            if preserved_tokens + msg_tokens > COMPACTION_TARGET_TOKENS:
+                break
+            preserved_tokens += msg_tokens
+            preserve_count += 1
+
+        # If we can't preserve any messages, just truncate
+        if preserve_count == 0:
+            return self._simple_truncation(messages)
+
+        # Split messages
+        to_summarize = messages[:-preserve_count] if preserve_count < len(messages) else []
+        to_preserve = messages[-preserve_count:]
+
+        if not to_summarize:
+            # Nothing to summarize
+            return messages
+
+        # Get the compaction agent
+        compaction_agent = get_compaction_agent()
+
+        # Build prompt for compaction
+        summary_prompt = self._build_compaction_prompt(to_summarize)
+
+        # Use a simple API call for compaction (not the full SDK)
+        # This avoids complexity of managing a separate session
+        summary = await self._call_compaction_api(
+            summary_prompt,
+            compaction_agent.model_override,
+            compaction_agent.max_tokens
+        )
+
+        # Build compacted message list
+        summary_message = {
+            "role": "system",
+            "content": f"## Earlier Conversation Summary\n\n{summary}\n\n---\n\nContinuing from the summarized point:",
+        }
+
+        compacted = [summary_message] + to_preserve
+
+        self._logger.info("SessionProcessor", "compaction_complete", {
+            "original_messages": len(messages),
+            "summarized_messages": len(to_summarize),
+            "preserved_messages": len(to_preserve),
+            "summary_length": len(summary),
+        })
+
+        return compacted
+
+    def _build_compaction_prompt(self, messages: List[Dict[str, Any]]) -> str:
+        """Build the prompt for the compaction agent.
+
+        Args:
+            messages: Messages to summarize
+
+        Returns:
+            Prompt string
+        """
+        lines = ["Please summarize the following conversation history:\n"]
+
+        for msg in messages:
+            role = msg.get("role", "unknown")
+            content = msg.get("content", "")
+
+            # Truncate very long messages
+            if len(content) > 2000:
+                content = content[:2000] + "... [truncated]"
+
+            if role == "user":
+                lines.append(f"**User:** {content}\n")
+            elif role == "assistant":
+                lines.append(f"**Assistant:** {content}\n")
+            elif role == "system":
+                lines.append(f"**System:** {content}\n")
+
+        lines.append("\nCreate a concise summary that preserves key context.")
+        return "\n".join(lines)
+
+    async def _call_compaction_api(
+        self,
+        prompt: str,
+        model: str,
+        max_tokens: int
+    ) -> str:
+        """Call Claude API directly for compaction.
+
+        This uses a simple API call rather than the full SDK to avoid
+        the complexity of managing a separate session.
+
+        Args:
+            prompt: The compaction prompt
+            model: Model to use
+            max_tokens: Maximum response tokens
+
+        Returns:
+            Summary text
+        """
+        # For now, use a simple fallback since we don't have direct API access
+        # In a full implementation, this would call the Claude API directly
+        # or use a lightweight SDK client
+
+        # Fallback: Extract key points heuristically
+        return self._heuristic_summary(prompt)
+
+    def _heuristic_summary(self, content: str) -> str:
+        """Create a heuristic summary when API is not available.
+
+        This is a fallback that extracts key information patterns.
+
+        Args:
+            content: Content to summarize
+
+        Returns:
+            Heuristic summary
+        """
+        lines = content.split('\n')
+        summary_parts = []
+
+        # Extract user questions (lines starting with **User:**)
+        user_messages = [l for l in lines if l.startswith('**User:**')]
+        if user_messages:
+            summary_parts.append("**Topics Discussed:**")
+            for msg in user_messages[:5]:  # First 5 user messages
+                # Extract the question/request
+                text = msg.replace('**User:**', '').strip()
+                if len(text) > 100:
+                    text = text[:100] + "..."
+                summary_parts.append(f"- {text}")
+
+        # Look for code blocks
+        code_blocks = re.findall(r'```[\w]*\n(.*?)```', content, re.DOTALL)
+        if code_blocks:
+            summary_parts.append("\n**Code Discussed:**")
+            for i, block in enumerate(code_blocks[:3]):  # First 3 code blocks
+                snippet = block.strip()[:100]
+                summary_parts.append(f"- Code block {i+1}: {snippet}...")
+
+        # Look for tool uses
+        tool_uses = re.findall(r'\[Using tool: ([^\]]+)\]', content)
+        if tool_uses:
+            unique_tools = list(dict.fromkeys(tool_uses))
+            summary_parts.append(f"\n**Tools Used:** {', '.join(unique_tools[:5])}")
+
+        if not summary_parts:
+            summary_parts.append("Earlier conversation context (summarized due to length).")
+
+        return '\n'.join(summary_parts)
+
+    def _simple_truncation(
+        self,
+        messages: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Simple truncation fallback when compaction fails.
+
+        Keeps most recent messages up to the target token limit.
+
+        Args:
+            messages: Full message history
+
+        Returns:
+            Truncated messages
+        """
+        truncated, _ = truncate_context_if_needed(
+            messages,
+            max_tokens=COMPACTION_TARGET_TOKENS,
+            logger=self._logger
+        )
+
+        if truncated != messages:
+            # Prepend truncation notice
+            notice = {
+                "role": "system",
+                "content": "[Earlier messages were truncated to fit context. Key context may be missing.]",
+            }
+            truncated = [notice] + truncated
+
+        return truncated
+
+    def estimate_context_tokens(self, messages: List[Dict[str, Any]]) -> int:
+        """Estimate token count for a message list.
+
+        Args:
+            messages: Messages to estimate
+
+        Returns:
+            Estimated token count
+        """
+        return sum(_estimate_message_tokens(m) for m in messages)
+
+    def should_compact(self, messages: List[Dict[str, Any]]) -> bool:
+        """Check if messages should be compacted.
+
+        Args:
+            messages: Messages to check
+
+        Returns:
+            True if compaction is recommended
+        """
+        if len(messages) < COMPACTION_MIN_MESSAGES:
+            return False
+        total_tokens = self.estimate_context_tokens(messages)
+        return total_tokens >= COMPACTION_TOKEN_THRESHOLD

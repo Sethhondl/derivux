@@ -1,0 +1,252 @@
+/**
+ * Status - Status bar, agent indicator
+ */
+
+/* Status Indicator */
+#status-indicator {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+#status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background-color: var(--success-color);
+}
+
+#status-dot.loading {
+    background-color: var(--accent-color);
+    animation: pulse 1s infinite;
+}
+
+#status-dot.error {
+    background-color: var(--error-color);
+}
+
+/* Status Bar */
+#status-bar {
+    display: flex;
+    align-items: center;
+    gap: 0;
+    font-size: 11px;
+    color: var(--text-secondary);
+    background-color: var(--bg-tertiary);
+    border-radius: 4px;
+    padding: 4px 8px;
+}
+
+.sb-segment {
+    padding: 0 6px;
+}
+
+.sb-divider {
+    color: var(--border-color);
+    font-size: 10px;
+}
+
+/* Model */
+.sb-model {
+    font-weight: 500;
+    color: var(--text-primary);
+}
+
+/* Project/Branch */
+.sb-project,
+.sb-branch {
+    color: var(--text-secondary);
+}
+
+/* Diff Stats */
+.sb-diff {
+    display: flex;
+    gap: 2px;
+}
+
+.sb-additions {
+    color: var(--success-color);
+}
+
+.sb-deletions {
+    color: var(--error-color);
+}
+
+/* Auth Method */
+.sb-auth {
+    font-weight: 500;
+}
+
+.sb-auth-api {
+    color: var(--accent-color);
+}
+
+.sb-auth-sub {
+    color: var(--success-color);
+}
+
+/* Agent Indicator */
+.sb-agent {
+    font-weight: 600;
+    cursor: pointer;
+    padding: 2px 8px;
+    border-radius: 3px;
+    transition: all 0.15s ease;
+}
+
+.sb-agent:hover {
+    opacity: 0.8;
+}
+
+.sb-agent-build {
+    background-color: var(--success-color);
+    color: white;
+}
+
+.sb-agent-plan {
+    background-color: var(--accent-color);
+    color: white;
+}
+
+.sb-agent-bypass {
+    background-color: var(--error-color) !important;
+    color: white !important;
+}
+
+.sb-agent-pending {
+    opacity: 0.7;
+}
+
+/* Tokens */
+.sb-tokens {
+    color: var(--text-secondary);
+}
+
+/* Time */
+.sb-time {
+    color: var(--text-secondary);
+    min-width: 30px;
+    text-align: right;
+}
+
+/* Inline Options */
+.inline-options-container {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-color);
+}
+
+.inline-option-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 10px 14px;
+    background-color: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    min-width: 120px;
+}
+
+.inline-option-btn:hover:not(:disabled) {
+    background-color: var(--bg-tertiary);
+    border-color: var(--accent-color);
+}
+
+.inline-option-btn.selected {
+    background-color: var(--accent-light);
+    border-color: var(--accent-color);
+}
+
+.inline-option-btn.disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+.inline-option-label {
+    font-weight: 500;
+    color: var(--text-primary);
+    font-size: 12px;
+}
+
+.inline-option-desc {
+    font-size: 10px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+}
+
+/* Doom Loop Warning */
+.doom-loop-warning {
+    margin-top: 12px;
+    padding: 12px;
+    background-color: rgba(245, 158, 11, 0.1);
+    border: 1px solid var(--warning-color);
+    border-radius: 6px;
+}
+
+.doom-loop-message {
+    font-size: 12px;
+    color: var(--warning-color);
+    font-weight: 500;
+    margin-bottom: 10px;
+}
+
+.doom-loop-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.doom-loop-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 8px 12px;
+    background-color: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.doom-loop-btn:hover:not(:disabled) {
+    background-color: var(--bg-tertiary);
+}
+
+.doom-loop-stop-btn {
+    border-color: var(--error-color);
+    background-color: rgba(203, 36, 49, 0.1);
+}
+
+.doom-loop-stop-btn:hover:not(:disabled) {
+    background-color: rgba(203, 36, 49, 0.2);
+}
+
+.doom-loop-btn.selected {
+    opacity: 1;
+    background-color: var(--accent-light);
+    border-color: var(--accent-color);
+}
+
+.doom-loop-btn.disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+.doom-loop-btn-label {
+    font-weight: 500;
+    color: var(--text-primary);
+    font-size: 11px;
+}
+
+.doom-loop-btn-desc {
+    font-size: 10px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+}

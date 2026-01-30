@@ -7,45 +7,83 @@ The registry provides simple routing:
 2. @mention (@simulink, @architect, etc.)
 3. Default to current primary agent
 
-This replaces the complex SpecializedAgentManager with its confidence
-scoring and continuity tracking.
+Key architectural decision: This module uses STRING-BASED REFERENCES for agents.
+Instead of storing AgentConfig objects in RoutingResult, we store the agent NAME.
+This prevents serialization issues when objects cross the MATLAB/Python boundary.
+
+When you need the full AgentConfig, call Agent.get(name) to look it up.
 """
 
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+import traceback
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
-from ..config.markdown import AgentDefinition, load_all_agents
+from .config import AgentConfig, normalize_permissions
 from ..permission import Permission, PermissionState
 
+logger = logging.getLogger(__name__)
 
-@dataclass
+if TYPE_CHECKING:
+    from ..config.markdown import AgentDefinition
+
+
+@dataclass(frozen=True)
 class RoutingResult:
     """Result of routing a message to an agent.
 
+    IMPORTANT: Uses string reference (agent_name) instead of storing
+    the AgentConfig object. This prevents serialization issues when
+    RoutingResult crosses the MATLAB/Python boundary.
+
     Attributes:
-        agent: The selected agent definition
+        agent_name: Name of the selected agent (string reference)
         cleaned_message: Message with command/mention stripped
         routing_type: How the agent was selected (command, mention, default)
         reason: Human-readable explanation
     """
-    agent: AgentDefinition
+    agent_name: str
     cleaned_message: str
-    routing_type: str  # 'command', 'mention', 'default'
+    routing_type: str  # 'command', 'mention', 'default', 'fallback'
     reason: str
+
+    def get_agent(self) -> Optional[AgentConfig]:
+        """Look up the full AgentConfig from the registry.
+
+        This performs a registry lookup each time it's called.
+        Use this when you need the full agent configuration.
+
+        Returns:
+            AgentConfig or None if agent not found
+        """
+        return Agent.get(self.agent_name)
+
+    @property
+    def agent(self) -> Optional[AgentConfig]:
+        """Alias for get_agent() for backward compatibility.
+
+        Note: This performs a registry lookup. For repeated access,
+        store the result: config = routing.agent
+        """
+        return self.get_agent()
 
 
 class _AgentRegistry:
     """Global agent registry (singleton).
 
-    Manages agent definitions loaded from markdown files.
+    Manages agent configurations loaded from markdown files.
     Provides simple routing without complex confidence scoring.
+
+    Key design: Stores AgentConfig objects internally, but all public
+    APIs use string names as references. This makes the registry the
+    single source of truth for agent configurations.
 
     Example:
         Agent.load("/path/to/.derivux/agents")
-        agent = Agent.get("simulink")
-        all_agents = Agent.list()
+        config = Agent.get("simulink")
+        all_names = Agent.list_names()
         primary = Agent.default()
     """
 
@@ -60,9 +98,9 @@ class _AgentRegistry:
     def _initialize(self) -> None:
         """Initialize the registry."""
         # All loaded agents by name
-        self._agents: Dict[str, AgentDefinition] = {}
+        self._agents: Dict[str, AgentConfig] = {}
 
-        # Command prefix to agent mapping
+        # Command prefix to agent name mapping
         self._commands: Dict[str, str] = {}
 
         # Current primary agent name
@@ -70,6 +108,38 @@ class _AgentRegistry:
 
         # Whether agents have been loaded
         self._loaded: bool = False
+
+    def reset(self) -> None:
+        """Reset the registry to a fresh state.
+
+        This clears all registered agents and resets state.
+        Use this when MATLAB restarts to ensure clean initialization.
+
+        Note: This is an instance method (not classmethod) because
+        the global `Agent` variable IS the singleton instance, not the class.
+        """
+        self._initialize()
+
+    def debug_state(self) -> Dict[str, Any]:
+        """Return debug info about registry state.
+
+        Use this to inspect the registry when debugging issues.
+
+        Returns:
+            Dict with loaded status, agent count, agent types, etc.
+        """
+        return {
+            "loaded": self._loaded,
+            "agent_count": len(self._agents),
+            "agent_names": list(self._agents.keys()),
+            "agent_types": {
+                name: type(agent).__name__
+                for name, agent in self._agents.items()
+            },
+            "current_primary": self._current_primary,
+            "commands": list(self._commands.keys()),
+            "singleton_id": id(self),
+        }
 
     def load(self, agents_dir: str) -> int:
         """Load agents from a directory.
@@ -80,61 +150,154 @@ class _AgentRegistry:
         Returns:
             Number of agents loaded
         """
-        agents = load_all_agents(agents_dir)
+        from ..config.markdown import load_all_agents
 
-        for agent in agents:
-            self._agents[agent.name] = agent
-            if agent.command:
-                self._commands[agent.command] = agent.name
+        agent_defs = load_all_agents(agents_dir)
+
+        for agent_def in agent_defs:
+            # Convert AgentDefinition to AgentConfig
+            config = self._def_to_config(agent_def)
+            self._register_config(config)
 
         self._loaded = True
-        return len(agents)
+        return len(agent_defs)
 
-    def register(self, agent: AgentDefinition) -> None:
-        """Register an agent definition directly.
+    def _def_to_config(self, agent_def: "AgentDefinition") -> AgentConfig:
+        """Convert AgentDefinition to AgentConfig.
 
         Args:
-            agent: Agent definition to register
+            agent_def: Legacy AgentDefinition from markdown parser
+
+        Returns:
+            New AgentConfig instance
         """
-        self._agents[agent.name] = agent
-        if agent.command:
-            self._commands[agent.command] = agent.name
+        return AgentConfig(
+            name=agent_def.name,
+            description=agent_def.description,
+            mode=agent_def.mode,
+            command=agent_def.command,
+            system_prompt=agent_def.system_prompt,
+            permissions=normalize_permissions(agent_def.permissions),
+            thinking_budget=agent_def.thinking_budget,
+            file_path=agent_def.file_path,
+        )
+
+    def _register_config(self, config: AgentConfig) -> None:
+        """Register an AgentConfig.
+
+        Args:
+            config: AgentConfig to register
+
+        Raises:
+            TypeError: If config is not an AgentConfig instance
+        """
+        # Defensive type check with detailed logging
+        if not isinstance(config, AgentConfig):
+            stack = ''.join(traceback.format_stack()[-6:])
+            logger.error(
+                f"_register_config received {type(config).__name__} instead of AgentConfig. "
+                f"Value: {config}. Stack: {stack}"
+            )
+
+            # Try to recover if it's a dict
+            if isinstance(config, dict):
+                logger.warning("Recovering: Converting dict to AgentConfig")
+                config = AgentConfig.from_dict(config)
+            else:
+                raise TypeError(
+                    f"_register_config expected AgentConfig, got {type(config).__name__}: {config}"
+                )
+
+        self._agents[config.name] = config
+
+        if config.command:
+            self._commands[config.command] = config.name
 
         # Set up permissions for this agent
-        for tool_name, permission_str in agent.permissions.items():
+        for tool_name, permission_str in config.permissions:
             state = PermissionState(permission_str)
-            Permission.set_agent_override(agent.name, tool_name, state)
+            Permission.set_agent_override(config.name, tool_name, state)
 
-    def get(self, name: str) -> Optional[AgentDefinition]:
+    def register(self, agent) -> None:
+        """Register an agent definition.
+
+        This accepts multiple input types for backward compatibility:
+        - AgentConfig: Registered directly
+        - dict: Converted via AgentConfig.from_dict()
+        - AgentDefinition: Converted via _def_to_config()
+
+        Args:
+            agent: Agent to register (AgentConfig, dict, or AgentDefinition)
+
+        Raises:
+            TypeError: If agent type is not supported
+        """
+        # Handle AgentConfig directly
+        if isinstance(agent, AgentConfig):
+            self._register_config(agent)
+            return
+
+        # Handle dict by converting to AgentConfig
+        if isinstance(agent, dict):
+            stack = ''.join(traceback.format_stack()[-4:])
+            logger.warning(
+                f"register() received dict, converting to AgentConfig: {agent.get('name', 'unknown')}. "
+                f"Stack: {stack}"
+            )
+            config = AgentConfig.from_dict(agent)
+            self._register_config(config)
+            return
+
+        # Handle AgentDefinition (has .name attribute)
+        if hasattr(agent, 'name') and hasattr(agent, 'description'):
+            config = self._def_to_config(agent)
+            self._register_config(config)
+            return
+
+        # Unknown type - raise with detailed info
+        raise TypeError(
+            f"Cannot register agent of type {type(agent).__name__}. "
+            f"Expected AgentConfig, dict, or AgentDefinition. Value: {agent}"
+        )
+
+    def register_config(self, config: AgentConfig) -> None:
+        """Register an AgentConfig directly.
+
+        Args:
+            config: AgentConfig to register
+        """
+        self._register_config(config)
+
+    def get(self, name: str) -> Optional[AgentConfig]:
         """Get an agent by name.
 
         Args:
             name: Agent name
 
         Returns:
-            AgentDefinition or None if not found
+            AgentConfig or None if not found
         """
         return self._agents.get(name)
 
-    def get_by_command(self, command: str) -> Optional[AgentDefinition]:
+    def get_by_command(self, command: str) -> Optional[AgentConfig]:
         """Get an agent by command prefix.
 
         Args:
             command: Command prefix (e.g., '/simulink')
 
         Returns:
-            AgentDefinition or None if not found
+            AgentConfig or None if not found
         """
         name = self._commands.get(command)
         if name:
             return self._agents.get(name)
         return None
 
-    def list(self) -> List[AgentDefinition]:
+    def list(self) -> List[AgentConfig]:
         """List all registered agents.
 
         Returns:
-            List of all agent definitions
+            List of all agent configurations
         """
         return list(self._agents.values())
 
@@ -146,19 +309,19 @@ class _AgentRegistry:
         """
         return list(self._agents.keys())
 
-    def list_primary(self) -> List[AgentDefinition]:
+    def list_primary(self) -> List[AgentConfig]:
         """List all primary agents.
 
         Returns:
-            List of primary agent definitions
+            List of primary agent configurations
         """
         return [a for a in self._agents.values() if a.is_primary]
 
-    def list_subagents(self) -> List[AgentDefinition]:
+    def list_subagents(self) -> List[AgentConfig]:
         """List all subagents.
 
         Returns:
-            List of subagent definitions
+            List of subagent configurations
         """
         return [a for a in self._agents.values() if a.is_subagent]
 
@@ -170,13 +333,21 @@ class _AgentRegistry:
         """
         return list(self._commands.keys())
 
-    def default(self) -> Optional[AgentDefinition]:
+    def default(self) -> Optional[AgentConfig]:
         """Get the current default (primary) agent.
 
         Returns:
             Current primary agent or None
         """
         return self._agents.get(self._current_primary)
+
+    def default_name(self) -> str:
+        """Get the name of the current default agent.
+
+        Returns:
+            Current primary agent name, or 'build' if not set
+        """
+        return self._current_primary
 
     def switch(self, name: str) -> bool:
         """Switch to a different primary agent.
@@ -209,7 +380,7 @@ class _AgentRegistry:
             # Can't toggle with less than 2 primary agents
             current = self.default()
             return {
-                "agent": current.name if current else "",
+                "agent": current.name if current else "build",
                 "description": current.description if current else ""
             }
 
@@ -244,7 +415,7 @@ class _AgentRegistry:
             message: User's message
 
         Returns:
-            RoutingResult with selected agent and cleaned message
+            RoutingResult with agent NAME (string reference) and cleaned message
         """
         message = message.strip()
 
@@ -255,7 +426,7 @@ class _AgentRegistry:
                 if agent:
                     cleaned = message[len(command):].strip()
                     return RoutingResult(
-                        agent=agent,
+                        agent_name=agent_name,
                         cleaned_message=cleaned,
                         routing_type="command",
                         reason=f"Explicit command: {command}",
@@ -269,7 +440,7 @@ class _AgentRegistry:
             if agent:
                 cleaned = message[mention_match.end():].strip()
                 return RoutingResult(
-                    agent=agent,
+                    agent_name=agent_name,
                     cleaned_message=cleaned,
                     routing_type="mention",
                     reason=f"@mention: @{agent_name}",
@@ -279,7 +450,7 @@ class _AgentRegistry:
         agent = self.default()
         if agent:
             return RoutingResult(
-                agent=agent,
+                agent_name=agent.name,
                 cleaned_message=message,
                 routing_type="default",
                 reason=f"Default: {agent.name}",
@@ -287,7 +458,7 @@ class _AgentRegistry:
 
         # Fallback if no agents loaded
         return RoutingResult(
-            agent=AgentDefinition(name="general", description="General agent"),
+            agent_name="general",
             cleaned_message=message,
             routing_type="fallback",
             reason="No agents loaded, using fallback",
@@ -307,6 +478,7 @@ class _AgentRegistry:
                 "mode": agent.mode,
             }
             for agent in self._agents.values()
+            if not agent.is_hidden  # Don't include hidden agents in UI
         ]
 
     def is_loaded(self) -> bool:
@@ -335,24 +507,24 @@ def create_default_agents() -> None:
     from ..tool.builtin import ToolNames
 
     # Build agent - primary, full access
-    build_agent = AgentDefinition(
+    build_agent = AgentConfig(
         name="build",
         description="Primary development agent with full tool access",
         mode="primary",
         command="",
         system_prompt=_BUILD_SYSTEM_PROMPT,
-        permissions={},  # All tools allowed by default
+        permissions=(),  # All tools allowed by default
     )
-    Agent.register(build_agent)
+    Agent.register_config(build_agent)
 
     # Plan agent - primary, read-only
-    plan_agent = AgentDefinition(
+    plan_agent = AgentConfig(
         name="plan",
         description="Planning and analysis agent (read-only)",
         mode="primary",
         command="",
         system_prompt=_PLAN_SYSTEM_PROMPT,
-        permissions={
+        permissions=tuple(sorted({
             ToolNames.MATLAB_EXECUTE: "deny",
             ToolNames.MATLAB_PLOT: "deny",
             ToolNames.SIMULINK_MODIFY: "deny",
@@ -360,48 +532,48 @@ def create_default_agents() -> None:
             ToolNames.FILE_MKDIR: "deny",
             ToolNames.WRITE: "deny",
             ToolNames.BASH: "ask",
-        },
+        }.items())),
     )
-    Agent.register(plan_agent)
+    Agent.register_config(plan_agent)
 
     # Simulink subagent
-    simulink_agent = AgentDefinition(
+    simulink_agent = AgentConfig(
         name="simulink",
         description="Simulink modeling and simulation expert",
         mode="subagent",
         command="/simulink",
         system_prompt=_SIMULINK_SYSTEM_PROMPT,
-        permissions={},
+        permissions=(),
         thinking_budget=16384,
     )
-    Agent.register(simulink_agent)
+    Agent.register_config(simulink_agent)
 
     # Git subagent
-    git_agent = AgentDefinition(
+    git_agent = AgentConfig(
         name="git",
         description="Git and version control expert",
         mode="subagent",
         command="/git",
         system_prompt=_GIT_SYSTEM_PROMPT,
-        permissions={
+        permissions=tuple(sorted({
             ToolNames.MATLAB_EXECUTE: "deny",
             ToolNames.MATLAB_PLOT: "deny",
             ToolNames.SIMULINK_QUERY: "deny",
             ToolNames.SIMULINK_MODIFY: "deny",
-        },
+        }.items())),
     )
-    Agent.register(git_agent)
+    Agent.register_config(git_agent)
 
     # General subagent for complex multi-step tasks
-    general_agent = AgentDefinition(
+    general_agent = AgentConfig(
         name="general",
         description="General-purpose agent for complex tasks",
         mode="subagent",
         command="/general",
         system_prompt=_GENERAL_SYSTEM_PROMPT,
-        permissions={},
+        permissions=(),
     )
-    Agent.register(general_agent)
+    Agent.register_config(general_agent)
 
 
 # Default system prompts
@@ -420,7 +592,12 @@ Always explain what you're doing and show relevant results to the user.
 When modifying code or models:
 1. First understand the existing structure
 2. Make changes incrementally
-3. Verify results after modifications"""
+3. Verify results after modifications
+
+When presenting choices, use [OPTIONS] syntax for clickable buttons:
+[OPTIONS]
+- **Label** - Description
+[/OPTIONS]"""
 
 _PLAN_SYSTEM_PROMPT = """You are an expert software architect and planning assistant.
 
@@ -437,7 +614,12 @@ You CANNOT:
 - Make changes to Simulink models
 
 Focus on understanding the problem deeply and creating a clear plan.
-When ready, the user will switch to build mode for implementation."""
+When ready, the user will switch to build mode for implementation.
+
+When presenting choices, use [OPTIONS] syntax for clickable buttons:
+[OPTIONS]
+- **Label** - Description
+[/OPTIONS]"""
 
 _SIMULINK_SYSTEM_PROMPT = """You are an expert Simulink modeling assistant.
 

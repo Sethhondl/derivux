@@ -1,5 +1,5 @@
 """
-Permission System - Two-tier permission model for tool access control.
+Permission System - Two-tier permission model with enhanced approval cascading.
 
 Permissions cascade in this order (later overrides earlier):
 1. Global defaults (from config)
@@ -12,13 +12,26 @@ Each permission can be:
 - allow: Tool can be used without prompting
 - ask: Tool requires user approval before each use
 - deny: Tool cannot be used at all
+
+Enhanced Features (inspired by OpenCode):
+- Session-scoped approval caching: Approvals can be remembered for the session
+- Pattern-based wildcards: e.g., 'matlab_*' approves all MATLAB tools
+- "Always" cascading: Persistent approvals that survive restarts
+
+Approval Scopes:
+- once: Single use (default)
+- session: Lasts until bridge restart
+- always: Persists to config file
 """
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, Dict, List, Optional, Set
+from fnmatch import fnmatch
+from typing import Any, Callable, Dict, List, Optional, Set
 import asyncio
 import uuid
+import json
+import os
 
 
 @dataclass
@@ -45,6 +58,19 @@ class PermissionState(Enum):
     DENY = "deny"
 
 
+class ApprovalScope(Enum):
+    """Scope for approval caching.
+
+    Determines how long an approval remains valid:
+    - ONCE: Single use, expires immediately after use
+    - SESSION: Lasts until the bridge is restarted
+    - ALWAYS: Persisted to config, survives restarts
+    """
+    ONCE = "once"
+    SESSION = "session"
+    ALWAYS = "always"
+
+
 @dataclass
 class PermissionRequest:
     """A request for permission approval.
@@ -58,14 +84,18 @@ class PermissionRequest:
         agent_name: Name of the agent making the request
         context: Additional context about the tool usage
         approved: Whether the request was approved (None if pending)
-        remember: If approved, whether to remember for future requests
+        remember: If approved, whether to remember for future requests (deprecated)
+        scope: Approval scope (once, session, always) - replaces remember
+        pattern: Optional pattern for wildcard approvals (e.g., "matlab_*")
     """
     request_id: str
     tool_name: str
     agent_name: str
     context: Dict = field(default_factory=dict)
     approved: Optional[bool] = None
-    remember: bool = False
+    remember: bool = False  # Deprecated, kept for backward compatibility
+    scope: ApprovalScope = ApprovalScope.ONCE
+    pattern: Optional[str] = None  # For wildcard approvals
 
     @classmethod
     def create(
@@ -142,7 +172,27 @@ class _PermissionRegistry:
         self._pending_requests: Dict[str, PermissionRequest] = {}
 
         # Remembered approvals (tool_name -> True means always allow)
+        # Deprecated: use session/persistent approvals instead
         self._remembered: Dict[str, bool] = {}
+
+        # Session-scoped approvals (cleared on restart)
+        # {tool_name: True} for exact matches
+        self._session_approvals: Dict[str, bool] = {}
+
+        # Session-scoped pattern approvals (e.g., "matlab_*")
+        self._session_patterns: Set[str] = set()
+
+        # Persistent approvals (saved to config file)
+        # Loaded on init, saved when "always" scope is used
+        self._persistent_approvals: Dict[str, bool] = {}
+        self._persistent_patterns: Set[str] = set()
+
+        # Config file path for persistent approvals
+        self._config_dir = os.path.expanduser("~/.derivux")
+        self._approvals_file = os.path.join(self._config_dir, "approvals.json")
+
+        # Load persistent approvals
+        self._load_persistent_approvals()
 
     def set_default(self, tool_name: str, state: PermissionState) -> None:
         """Set the global default permission for a tool.
@@ -256,7 +306,12 @@ class _PermissionRegistry:
         1. Global default (or ALLOW if not set)
         2. Agent-specific override (if exists)
 
-        After cascade, global settings are applied:
+        After cascade, approval caches are checked (in order):
+        1. Persistent (always) approvals - exact match and patterns
+        2. Session approvals - exact match and patterns
+        3. Remembered approvals (legacy, single-use)
+
+        Finally, global settings are applied:
         - If auto_execute is enabled, ASK becomes ALLOW
 
         Args:
@@ -277,14 +332,23 @@ class _PermissionRegistry:
             if tool_name in agent_perms:
                 state = agent_perms[tool_name]
 
+        # For ASK state, check approval caches
+        if state == PermissionState.ASK:
+            # Check persistent (always) approvals first
+            if self._check_persistent_approval(tool_name):
+                state = PermissionState.ALLOW
+
+            # Check session approvals
+            elif self._check_session_approval(tool_name):
+                state = PermissionState.ALLOW
+
+            # Check legacy remembered approvals (backward compatibility)
+            elif self._remembered.get(tool_name):
+                state = PermissionState.ALLOW
+
         # Apply auto_execute setting: ASK becomes ALLOW
         if state == PermissionState.ASK and self._global_settings.auto_execute:
             state = PermissionState.ALLOW
-
-        # Check remembered approvals for ASK state
-        if state == PermissionState.ASK:
-            if self._remembered.get(tool_name):
-                state = PermissionState.ALLOW
 
         return state
 
@@ -359,6 +423,8 @@ class _PermissionRegistry:
         """Request approval for a tool.
 
         Creates a PermissionRequest and waits for approval via callback.
+        When approved, the approval is cached according to the scope
+        specified in the response.
 
         Args:
             tool_name: Tool requesting approval
@@ -384,21 +450,41 @@ class _PermissionRegistry:
         # Clean up and return result
         self._pending_requests.pop(request.request_id, None)
 
-        if request.approved and request.remember:
-            self._remembered[tool_name] = True
+        if request.approved:
+            # Apply cascading approval based on scope
+            if request.pattern:
+                # Pattern-based approval
+                self.approve_with_cascade(
+                    tool_name,
+                    scope=request.scope,
+                    pattern=request.pattern
+                )
+            elif request.scope != ApprovalScope.ONCE:
+                # Non-pattern approval with session/always scope
+                self.approve_with_cascade(
+                    tool_name,
+                    scope=request.scope
+                )
+            elif request.remember:
+                # Legacy backward compatibility
+                self._remembered[tool_name] = True
 
         return request.approved or False
 
     def approve(
         self,
         request_id: str,
-        remember: bool = False
+        remember: bool = False,
+        scope: ApprovalScope = ApprovalScope.ONCE,
+        pattern: Optional[str] = None
     ) -> bool:
         """Approve a pending permission request.
 
         Args:
             request_id: ID of the request to approve
-            remember: If True, remember this approval for future requests
+            remember: If True, remember this approval (deprecated, use scope)
+            scope: Approval scope (once, session, always)
+            pattern: Optional pattern for wildcard approval
 
         Returns:
             True if request was found and approved
@@ -406,7 +492,9 @@ class _PermissionRegistry:
         request = self._pending_requests.get(request_id)
         if request:
             request.approved = True
-            request.remember = remember
+            request.remember = remember  # Backward compatibility
+            request.scope = scope
+            request.pattern = pattern
             return True
         return False
 
@@ -470,9 +558,222 @@ class _PermissionRegistry:
         """Clear all remembered approvals."""
         self._remembered.clear()
 
+    def clear_session_approvals(self) -> None:
+        """Clear session-scoped approvals (not persistent ones)."""
+        self._session_approvals.clear()
+        self._session_patterns.clear()
+
     def clear(self) -> None:
         """Clear all permissions. Used for testing."""
         self._initialize()
+
+    # =========================================================================
+    # Enhanced Approval Cascading (inspired by OpenCode)
+    # =========================================================================
+
+    def approve_with_cascade(
+        self,
+        tool_name: str,
+        scope: ApprovalScope = ApprovalScope.SESSION,
+        pattern: Optional[str] = None
+    ) -> None:
+        """Approve a tool with specified scope and optional pattern.
+
+        This is the primary method for granting approvals with different
+        persistence levels. When a pattern is provided, it applies to all
+        matching tools (e.g., "matlab_*" approves matlab_execute, matlab_plot, etc.)
+
+        Args:
+            tool_name: Exact tool name to approve (ignored if pattern provided)
+            scope: How long the approval lasts (once, session, always)
+            pattern: Optional wildcard pattern (e.g., "matlab_*", "*_execute")
+
+        Example:
+            # Approve all MATLAB tools for this session
+            Permission.approve_with_cascade("", ApprovalScope.SESSION, "matlab_*")
+
+            # Approve a single tool persistently
+            Permission.approve_with_cascade("bash", ApprovalScope.ALWAYS)
+        """
+        if pattern:
+            # Pattern-based approval
+            if scope == ApprovalScope.SESSION:
+                self._session_patterns.add(pattern)
+            elif scope == ApprovalScope.ALWAYS:
+                self._persistent_patterns.add(pattern)
+                self._save_persistent_approvals()
+            # ONCE scope doesn't make sense for patterns
+        else:
+            # Exact tool name approval
+            if scope == ApprovalScope.ONCE:
+                # Single use - handled by the remembered dict (backward compat)
+                self._remembered[tool_name] = True
+            elif scope == ApprovalScope.SESSION:
+                self._session_approvals[tool_name] = True
+            elif scope == ApprovalScope.ALWAYS:
+                self._persistent_approvals[tool_name] = True
+                self._save_persistent_approvals()
+
+    def revoke_approval(
+        self,
+        tool_name: str,
+        scope: Optional[ApprovalScope] = None,
+        pattern: Optional[str] = None
+    ) -> None:
+        """Revoke an approval for a tool or pattern.
+
+        Args:
+            tool_name: Tool name to revoke (ignored if pattern provided)
+            scope: Specific scope to revoke from (None = all scopes)
+            pattern: Optional pattern to revoke
+        """
+        if pattern:
+            if scope is None or scope == ApprovalScope.SESSION:
+                self._session_patterns.discard(pattern)
+            if scope is None or scope == ApprovalScope.ALWAYS:
+                self._persistent_patterns.discard(pattern)
+                self._save_persistent_approvals()
+        else:
+            if scope is None or scope == ApprovalScope.ONCE:
+                self._remembered.pop(tool_name, None)
+            if scope is None or scope == ApprovalScope.SESSION:
+                self._session_approvals.pop(tool_name, None)
+            if scope is None or scope == ApprovalScope.ALWAYS:
+                self._persistent_approvals.pop(tool_name, None)
+                self._save_persistent_approvals()
+
+    def _check_session_approval(self, tool_name: str) -> bool:
+        """Check if a tool has session-scoped approval.
+
+        Args:
+            tool_name: Tool to check
+
+        Returns:
+            True if tool is approved for this session
+        """
+        # Check exact match
+        if self._session_approvals.get(tool_name):
+            return True
+
+        # Check patterns
+        return self._check_pattern_match(tool_name, self._session_patterns)
+
+    def _check_persistent_approval(self, tool_name: str) -> bool:
+        """Check if a tool has persistent (always) approval.
+
+        Args:
+            tool_name: Tool to check
+
+        Returns:
+            True if tool has persistent approval
+        """
+        # Check exact match
+        if self._persistent_approvals.get(tool_name):
+            return True
+
+        # Check patterns
+        return self._check_pattern_match(tool_name, self._persistent_patterns)
+
+    def _check_pattern_match(self, tool_name: str, patterns: Set[str]) -> bool:
+        """Check if tool name matches any pattern in the set.
+
+        Uses fnmatch-style patterns:
+        - * matches everything
+        - ? matches any single character
+        - [seq] matches any character in seq
+        - [!seq] matches any character not in seq
+
+        Args:
+            tool_name: Tool name to check
+            patterns: Set of patterns to match against
+
+        Returns:
+            True if tool name matches any pattern
+        """
+        for pattern in patterns:
+            if fnmatch(tool_name, pattern):
+                return True
+        return False
+
+    def _load_persistent_approvals(self) -> None:
+        """Load persistent approvals from config file."""
+        if not os.path.exists(self._approvals_file):
+            return
+
+        try:
+            with open(self._approvals_file, "r") as f:
+                data = json.load(f)
+
+            # Load exact approvals
+            self._persistent_approvals = data.get("approvals", {})
+
+            # Load patterns
+            self._persistent_patterns = set(data.get("patterns", []))
+
+        except (json.JSONDecodeError, IOError):
+            # Invalid or inaccessible file - start fresh
+            pass
+
+    def _save_persistent_approvals(self) -> None:
+        """Save persistent approvals to config file."""
+        # Ensure config directory exists
+        os.makedirs(self._config_dir, exist_ok=True)
+
+        data = {
+            "approvals": self._persistent_approvals,
+            "patterns": list(self._persistent_patterns),
+        }
+
+        try:
+            with open(self._approvals_file, "w") as f:
+                json.dump(data, f, indent=2)
+        except IOError:
+            # Can't save - silently fail (approvals still work for session)
+            pass
+
+    def get_approval_status(self, tool_name: str) -> Dict[str, bool]:
+        """Get detailed approval status for a tool.
+
+        Useful for debugging and UI display.
+
+        Args:
+            tool_name: Tool to check
+
+        Returns:
+            Dict with keys: remembered, session, session_pattern,
+            persistent, persistent_pattern, effective
+        """
+        session_pattern = self._check_pattern_match(tool_name, self._session_patterns)
+        persistent_pattern = self._check_pattern_match(tool_name, self._persistent_patterns)
+
+        return {
+            "remembered": self._remembered.get(tool_name, False),
+            "session": self._session_approvals.get(tool_name, False),
+            "session_pattern": session_pattern,
+            "persistent": self._persistent_approvals.get(tool_name, False),
+            "persistent_pattern": persistent_pattern,
+            "effective": (
+                self._remembered.get(tool_name, False) or
+                self._session_approvals.get(tool_name, False) or
+                session_pattern or
+                self._persistent_approvals.get(tool_name, False) or
+                persistent_pattern
+            ),
+        }
+
+    def list_approvals(self) -> Dict[str, Any]:
+        """List all current approvals for debugging/UI.
+
+        Returns:
+            Dict with keys: session_tools, session_patterns,
+            persistent_tools, persistent_patterns
+        """
+        return {
+            "session_tools": list(self._session_approvals.keys()),
+            "session_patterns": list(self._session_patterns),
+            "persistent_tools": list(self._persistent_approvals.keys()),
+            "persistent_patterns": list(self._persistent_patterns),
+        }
 
 
 # Global singleton instance

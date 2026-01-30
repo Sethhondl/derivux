@@ -67,17 +67,18 @@ class TabState:
 
 
 # Import new architecture components
-from .agent import Agent, RoutingResult, create_default_agents
+from .agent import Agent, AgentConfig, RoutingResult, create_default_agents
 from .permission import Permission, PermissionState, GlobalSettings
 from .session import SessionProcessor
+
+
 from .config import ConfigLoader, load_config
 from .tool.builtin import register_builtin_tools
 
-# Import existing utilities
-from .agent_manager import AgentManager
+# Import utilities
 from .image_queue import poll_images, clear_images
 from .logger import get_logger, configure_logger
-from .matlab_tools import set_headless_mode as _set_headless_mode
+from .engine import set_headless_mode as _set_headless_mode
 
 # Check SDK availability
 try:
@@ -86,9 +87,6 @@ try:
 except ImportError:
     AGENT_SDK_AVAILABLE = False
     ClaudeAgentOptions = None
-
-# Fallback process manager
-from .process_manager import ClaudeProcessManager
 
 
 class MatlabBridge:
@@ -107,15 +105,17 @@ class MatlabBridge:
         end
     """
 
-    def __init__(self, use_agent_sdk: bool = True):
+    def __init__(self):
         """Initialize the bridge.
 
-        Args:
-            use_agent_sdk: If True, use Claude Agent SDK (recommended).
+        Requires Claude Agent SDK to be installed.
         """
         self._logger = get_logger()
-        self.agent_manager = AgentManager()  # Local interceptor agents
-        self._use_sdk = use_agent_sdk and AGENT_SDK_AVAILABLE
+
+        if not AGENT_SDK_AVAILABLE:
+            raise RuntimeError(
+                "Claude Agent SDK not available. Install with: pip install claude-agent-sdk"
+            )
 
         # Initialize new architecture
         self._initialize_new_architecture()
@@ -127,11 +127,10 @@ class MatlabBridge:
         self._processor: Optional[SessionProcessor] = None
         self._processor_running = False
 
-        # Current routing state
-        self._current_routing: Optional[RoutingResult] = None
-
-        # CLI fallback mode
-        self._process_manager: Optional[ClaudeProcessManager] = None
+        # Current routing state (store primitives, not objects)
+        self._current_agent_name: str = ""
+        self._current_routing_type: str = ""
+        self._current_routing_reason: str = ""
 
         # Async state
         self._async_response: Optional[Dict[str, Any]] = None
@@ -157,15 +156,11 @@ class MatlabBridge:
         self._active_tab_id: Optional[str] = None
         self._next_tab_number: int = 1
 
-        # Initialize based on mode
-        if self._use_sdk:
-            self._processor = SessionProcessor(model=self._current_model)
-            self._start_persistent_loop()
-        else:
-            self._process_manager = ClaudeProcessManager()
+        # Initialize SDK mode
+        self._processor = SessionProcessor(model=self._current_model)
+        self._start_persistent_loop()
 
         self._logger.info("MatlabBridge", "bridge_initialized", {
-            "sdk_mode": self._use_sdk,
             "sdk_available": AGENT_SDK_AVAILABLE,
             "model": self._current_model,
             "agents_loaded": len(Agent.list()),
@@ -173,6 +168,11 @@ class MatlabBridge:
 
     def _initialize_new_architecture(self) -> None:
         """Initialize the new architecture components."""
+        # Reset agent registry to ensure clean state
+        # This is important when MATLAB restarts - the Python singleton may
+        # persist across sessions with stale state
+        Agent.reset()
+
         # Register built-in tools
         register_builtin_tools()
 
@@ -187,7 +187,9 @@ class MatlabBridge:
             self._config = None
 
         # Try to load agents from .derivux/agents/
-        project_root = Path.cwd()
+        # Find project root from package location (bridge.py is at <root>/python/derivux/)
+        package_dir = Path(__file__).parent  # .../python/derivux/
+        project_root = package_dir.parent.parent  # .../
         agents_dir = project_root / ".derivux" / "agents"
 
         if agents_dir.exists():
@@ -202,6 +204,9 @@ class MatlabBridge:
             self._logger.info("MatlabBridge", "default_agents_created", {
                 "count": len(Agent.list()),
             })
+
+        # Log debug state for troubleshooting
+        self._logger.info("MatlabBridge", "agent_registry_state", Agent.debug_state())
 
     def _start_persistent_loop(self) -> None:
         """Start a persistent event loop in a background thread."""
@@ -259,20 +264,15 @@ class MatlabBridge:
 
     @property
     def using_agent_sdk(self) -> bool:
-        """Check if using Agent SDK mode."""
-        return self._use_sdk
+        """Check if using Agent SDK mode (always True in new architecture)."""
+        return True
 
     def is_claude_available(self) -> bool:
         """Check if Claude is available."""
-        if self._use_sdk:
-            return AGENT_SDK_AVAILABLE
-        else:
-            return self._process_manager.is_claude_available()
+        return AGENT_SDK_AVAILABLE
 
     def get_claude_path(self) -> str:
-        """Get path to Claude CLI."""
-        if self._process_manager:
-            return self._process_manager.get_claude_path()
+        """Get path to Claude CLI (deprecated - SDK mode only)."""
         return ""
 
     def dispatch_to_agent(
@@ -280,15 +280,16 @@ class MatlabBridge:
         message: str,
         context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        """Try to dispatch message to a local interceptor agent."""
-        message = str(message) if message else ""
-        handled, response, agent_name = self.agent_manager.dispatch(
-            message, context or {}
-        )
+        """Try to dispatch message to a local interceptor agent.
+
+        Note: Local interceptor agents have been deprecated. This method
+        now always returns 'not handled' for backward compatibility.
+        Use the new Agent registry (agent/registry.py) for agent routing.
+        """
         return {
-            'handled': handled,
-            'response': response,
-            'agent_name': agent_name
+            'handled': False,
+            'response': '',
+            'agent_name': ''
         }
 
     def send_message(
@@ -303,16 +304,7 @@ class MatlabBridge:
         prompt = str(prompt) if prompt else ""
         context = str(context) if context else ""
 
-        if self._use_sdk:
-            return self._send_message_sdk(prompt, context)
-        else:
-            return self._process_manager.send_message(
-                prompt=prompt,
-                context=context,
-                allowed_tools=allowed_tools,
-                timeout=timeout,
-                resume_session=resume_session
-            )
+        return self._send_message_sdk(prompt, context)
 
     def _send_message_sdk(self, prompt: str, context: str) -> Dict[str, Any]:
         """Send message using Session Processor."""
@@ -343,9 +335,9 @@ class MatlabBridge:
 
         # Start processor with current agent if needed
         if not self._processor_running:
-            agent = Agent.default()
-            if agent:
-                await self._processor.start(agent)
+            agent_name = Agent.default_name()
+            if agent_name:
+                await self._processor.start(agent_name)
                 self._processor_running = True
 
         return await self._processor.query_full(prompt)
@@ -379,7 +371,6 @@ class MatlabBridge:
         self._logger.info("MatlabBridge", "async_message_started", {
             "prompt_length": len(prompt),
             "context_length": len(context),
-            "sdk_mode": self._use_sdk
         })
 
         with self._async_lock:
@@ -392,80 +383,85 @@ class MatlabBridge:
         clear_images()
 
         # Route message to appropriate agent
-        routing = None
-        if self._use_sdk:
-            routing = Agent.route(prompt)
-            self._current_routing = routing
+        routing = Agent.route(prompt)
+        # Store routing info as primitives (strings), not objects
+        self._current_agent_name = routing.agent_name
+        self._current_routing_type = routing.routing_type
+        self._current_routing_reason = routing.reason
 
-            self._logger.info("MatlabBridge", "agent_routing", {
-                "agent_name": routing.agent.name,
-                "routing_type": routing.routing_type,
-                "reason": routing.reason
-            })
+        self._logger.info("MatlabBridge", "agent_routing", {
+            "agent_name": routing.agent_name,
+            "routing_type": routing.routing_type,
+            "reason": routing.reason
+        })
 
-        if self._use_sdk:
-            self._async_thread = threading.Thread(
-                target=self._run_sdk_async,
-                args=(prompt, context, routing),
-                daemon=True
-            )
-            self._async_thread.start()
-        else:
-            def on_chunk(chunk: str) -> None:
-                with self._async_lock:
-                    self._async_chunks.append(chunk)
-
-            def on_complete(response: Dict[str, Any]) -> None:
-                with self._async_lock:
-                    self._async_response = response
-                    self._async_complete = True
-
-            self._process_manager.send_message_async(
-                prompt=prompt,
-                chunk_callback=on_chunk,
-                complete_callback=on_complete,
-                context=context,
-                allowed_tools=allowed_tools,
-                resume_session=resume_session
-            )
+        # Pass primitives (strings) to the async thread, not objects
+        self._async_thread = threading.Thread(
+            target=self._run_sdk_async,
+            args=(prompt, context, routing.agent_name, routing.cleaned_message, routing.reason),
+            daemon=True
+        )
+        self._async_thread.start()
 
     def _run_sdk_async(
         self,
         prompt: str,
         context: str,
-        routing: Optional[RoutingResult] = None
+        agent_name: str,
+        cleaned_message: str,
+        routing_reason: str
     ) -> None:
-        """Run SDK query in background thread."""
-        message = routing.cleaned_message if routing else prompt
+        """Run SDK query in background thread.
+
+        Note: This method receives primitives (strings), not objects.
+        This prevents serialization issues across thread boundaries.
+        """
+        message = cleaned_message if cleaned_message else prompt
         full_prompt = f"{context}\n\n{message}" if context else message
-        agent_name = routing.agent.name if routing else "general"
 
         async def run():
             try:
                 # Ensure processor is started with correct agent
-                if routing and routing.agent:
+                if agent_name:
                     # Use processor's actual state, not potentially-stale flag
                     processor_running = self._processor.is_running if self._processor else False
-                    current_agent = self._processor.current_agent if self._processor else None
+                    current_agent_name = self._processor.current_agent_name if self._processor else None
 
                     needs_restart = (
                         not processor_running or
-                        not current_agent or
-                        current_agent.name != routing.agent.name
+                        not current_agent_name or
+                        current_agent_name != agent_name
                     )
 
                     if needs_restart:
+                        # Get conversation history from active tab for context preservation
+                        conversation_messages = []
+                        if self._active_tab_id and self._active_tab_id in self._tab_states:
+                            conversation_messages = self._tab_states[self._active_tab_id].messages.copy()
+                            self._logger.info("MatlabBridge", "preserving_context", {
+                                "tab_id": self._active_tab_id,
+                                "message_count": len(conversation_messages),
+                                "from_agent": current_agent_name or "none",
+                                "to_agent": agent_name,
+                            })
+
                         # Stop if actually running (processor handles if already stopped)
                         if processor_running and self._processor:
                             await self._processor.stop()
 
-                        await self._processor.start(routing.agent)
+                        # Start new agent with conversation context (pass name, not object)
+                        await self._processor.start(agent_name, conversation_messages)
                         self._processor_running = True
 
                 elif not (self._processor.is_running if self._processor else False):
-                    agent = Agent.default()
-                    if agent and self._processor:
-                        await self._processor.start(agent)
+                    default_name = Agent.default_name()
+                    if default_name and self._processor:
+                        # Also preserve context for initial agent start if we have messages
+                        conversation_messages = []
+                        if self._active_tab_id and self._active_tab_id in self._tab_states:
+                            conversation_messages = self._tab_states[self._active_tab_id].messages.copy()
+
+                        await self._processor.start(default_name, conversation_messages)
                         self._processor_running = True
 
                 text_parts = []
@@ -502,7 +498,7 @@ class MatlabBridge:
                         'error': '',
                         'session_id': self._processor.session_id or '',
                         'agent_name': agent_name,
-                        'routing_reason': routing.reason if routing else ''
+                        'routing_reason': routing_reason
                     }
                     self._async_complete = True
 
@@ -524,16 +520,18 @@ class MatlabBridge:
                         'error': 'Cancelled by user',
                         'session_id': '',
                         'agent_name': agent_name,
-                        'routing_reason': routing.reason if routing else '',
+                        'routing_reason': routing_reason,
                         'interrupted': True
                     }
                     self._async_complete = True
 
             except Exception as e:
+                import traceback
                 self._logger.error("MatlabBridge", "async_error", {
                     "agent_name": agent_name,
                     "error": str(e),
-                    "error_type": type(e).__name__
+                    "error_type": type(e).__name__,
+                    "traceback": traceback.format_exc()
                 })
 
                 with self._async_lock:
@@ -544,7 +542,7 @@ class MatlabBridge:
                         'error': str(e),
                         'session_id': '',
                         'agent_name': agent_name,
-                        'routing_reason': routing.reason if routing else ''
+                        'routing_reason': routing_reason
                     }
                     self._async_complete = True
 
@@ -558,7 +556,7 @@ class MatlabBridge:
                             'error': 'Unexpected error',
                             'session_id': '',
                             'agent_name': agent_name,
-                            'routing_reason': routing.reason if routing else ''
+                            'routing_reason': routing_reason
                         }
                         self._async_complete = True
 
@@ -604,14 +602,12 @@ class MatlabBridge:
             return self._async_response
 
     def stop_process(self) -> None:
-        """Stop any running process."""
-        if self._process_manager:
-            self._process_manager.stop_process()
+        """Stop any running process (deprecated - use interrupt_process)."""
+        self.interrupt_process()
 
     def interrupt_process(self) -> bool:
         """Interrupt running async process."""
         self._logger.info("MatlabBridge", "interrupt_requested", {
-            "sdk_mode": self._use_sdk,
             "async_complete": self._async_complete
         })
 
@@ -637,7 +633,7 @@ class MatlabBridge:
                 self._loop.call_soon_threadsafe(self._current_task.cancel)
                 time.sleep(0.1)
 
-        if self._use_sdk and self._processor_running and self._processor:
+        if self._processor_running and self._processor:
             try:
                 if self._loop and self._loop.is_running():
                     async def stop_processor():
@@ -658,9 +654,6 @@ class MatlabBridge:
                     "error": str(e)
                 })
 
-        if self._process_manager:
-            self._process_manager.stop_process()
-
         self._interrupt_requested = False
         return True
 
@@ -668,7 +661,6 @@ class MatlabBridge:
         """Gracefully shutdown the bridge."""
         self._logger.info("MatlabBridge", "shutdown_started", {
             "timeout": timeout,
-            "sdk_mode": self._use_sdk
         })
 
         with self._shutdown_lock:
@@ -687,13 +679,7 @@ class MatlabBridge:
                 }
                 self._async_complete = True
 
-        clean_shutdown = True
-
-        if self._use_sdk:
-            clean_shutdown = self._shutdown_event_loop(timeout)
-
-        if self._process_manager:
-            self._process_manager.stop_process()
+        clean_shutdown = self._shutdown_event_loop(timeout)
 
         if self._atexit_registered:
             try:
@@ -752,30 +738,47 @@ class MatlabBridge:
             return False
 
     def register_agent(self, agent: Any) -> None:
-        """Register a local interceptor agent."""
-        self.agent_manager.register_agent(agent)
+        """Register a local interceptor agent.
+
+        Deprecated: Local interceptor agents have been removed.
+        Use the new Agent registry (.derivux/agents/) instead.
+        """
+        self._logger.warn("MatlabBridge", "deprecated_method", {
+            "method": "register_agent",
+            "message": "Local interceptor agents deprecated. Use .derivux/agents/ markdown files."
+        })
 
     def remove_agent(self, agent_name: str) -> bool:
-        """Remove an agent by name."""
-        return self.agent_manager.remove_agent(agent_name)
+        """Remove an agent by name.
+
+        Deprecated: Local interceptor agents have been removed.
+        """
+        self._logger.warn("MatlabBridge", "deprecated_method", {
+            "method": "remove_agent",
+            "message": "Local interceptor agents deprecated."
+        })
+        return False
 
     def get_agent_names(self) -> List[str]:
-        """Get list of registered agent names."""
-        return self.agent_manager.get_agent_names()
+        """Get list of registered agent names.
+
+        Returns names from the new Agent registry instead of legacy system.
+        """
+        return Agent.list_names()
 
     def get_session_id(self) -> str:
         """Get current session ID."""
-        if self._use_sdk and self._processor:
+        if self._processor:
             return self._processor.session_id or ''
-        elif self._process_manager:
-            return self._process_manager.session_id
         return ''
 
     def clear_conversation(self) -> None:
         """Clear conversation history and reset."""
-        self._current_routing = None
+        self._current_agent_name = ""
+        self._current_routing_type = ""
+        self._current_routing_reason = ""
 
-        if self._use_sdk and self._processor:
+        if self._processor:
             if self._loop and self._loop.is_running():
                 future = asyncio.run_coroutine_threadsafe(
                     self._reset_processor_async(), self._loop
@@ -811,7 +814,7 @@ class MatlabBridge:
 
     def get_conversation_turns(self) -> int:
         """Get the current conversation turn count."""
-        if self._use_sdk and self._processor:
+        if self._processor:
             return self._processor.turn_count
         return 0
 
@@ -829,13 +832,18 @@ class MatlabBridge:
 
     def get_current_agent_name(self) -> str:
         """Get the name of the currently active agent."""
-        if self._processor and self._processor.current_agent:
-            return self._processor.current_agent.name
+        if self._processor and self._processor.current_agent_name:
+            return self._processor.current_agent_name
         return ""
 
     def get_last_routing_info(self) -> Dict[str, Any]:
         """Get information about the last routing decision."""
-        if not self._current_routing:
+        # Use stored string values (not routing object)
+        agent_name = getattr(self, '_current_agent_name', '')
+        routing_type = getattr(self, '_current_routing_type', '')
+        routing_reason = getattr(self, '_current_routing_reason', '')
+
+        if not agent_name:
             return {
                 'agent_name': '',
                 'command': '',
@@ -844,12 +852,16 @@ class MatlabBridge:
                 'reason': ''
             }
 
+        # Look up agent to get command
+        agent = Agent.get(agent_name)
+        agent_command = agent.command if agent else ''
+
         return {
-            'agent_name': self._current_routing.agent.name,
-            'command': self._current_routing.agent.command,
-            'is_explicit': self._current_routing.routing_type == 'command',
-            'confidence': 1.0 if self._current_routing.routing_type in ('command', 'mention') else 0.0,
-            'reason': self._current_routing.reason
+            'agent_name': agent_name,
+            'command': agent_command,
+            'is_explicit': routing_type == 'command',
+            'confidence': 1.0 if routing_type in ('command', 'mention') else 0.0,
+            'reason': routing_reason
         }
 
     def force_agent(self, agent_name: str) -> bool:
@@ -861,7 +873,7 @@ class MatlabBridge:
         """Switch to a different primary agent (build/plan)."""
         return Agent.switch(agent_name)
 
-    def switch_agent(self, agent_name: str) -> bool:
+    def switch_agent(self, agent_name: str) -> Dict[str, Any]:
         """Switch to a specific agent by name.
 
         This is the preferred method for MATLAB to use when the UI
@@ -873,20 +885,31 @@ class MatlabBridge:
             agent_name: Name of the agent to switch to ('build' or 'plan')
 
         Returns:
-            True if switch was successful
+            Dict with:
+                - success: True if switch was successful
+                - pending: True if change will take effect on next message
+                  (because a session is currently active)
         """
         success = Agent.switch(agent_name)
 
+        # Check if there's an active session - if so, change is pending
+        pending = False
+        if success and self._processor_running and self._processor:
+            current_agent_name = self._processor.current_agent_name
+            if current_agent_name and current_agent_name != agent_name:
+                pending = True
+
         if success:
             self._logger.info("MatlabBridge", "agent_switched", {
-                "agent_name": agent_name
+                "agent_name": agent_name,
+                "pending": pending
             })
         else:
             self._logger.warn("MatlabBridge", "agent_switch_failed", {
                 "agent_name": agent_name
             })
 
-        return success
+        return {"success": success, "pending": pending}
 
     # =========================================================================
     # Agent and Global Settings API (New Architecture)
@@ -896,13 +919,28 @@ class MatlabBridge:
         """Toggle between primary agents (build ↔ plan).
 
         Returns:
-            Dict with 'agent' (name) and 'description' keys
+            Dict with:
+                - agent: Name of the new agent
+                - description: Agent description
+                - pending: True if change will take effect on next message
+                  (because a session is currently active)
         """
         result = Agent.toggle_primary()
+        new_agent_name = result.get("agent", "")
+
+        # Check if there's an active session - if so, change is pending
+        pending = False
+        if new_agent_name and self._processor_running and self._processor:
+            current_agent_name = self._processor.current_agent_name
+            if current_agent_name and current_agent_name != new_agent_name:
+                pending = True
+
+        result["pending"] = pending
 
         self._logger.info("MatlabBridge", "primary_agent_toggled", {
-            "new_agent": result.get("agent", ""),
-            "description": result.get("description", "")
+            "new_agent": new_agent_name,
+            "description": result.get("description", ""),
+            "pending": pending
         })
 
         return result
@@ -944,12 +982,11 @@ class MatlabBridge:
             Dict with 'auto_execute', 'bypass_mode', and 'current_agent' keys
         """
         settings = Permission.get_global_settings()
-        current_agent = Agent.default()
 
         return {
             "auto_execute": settings.auto_execute,
             "bypass_mode": settings.bypass_mode,
-            "current_agent": current_agent.name if current_agent else "build"
+            "current_agent": Agent.default_name() or "build"
         }
 
     # =========================================================================
@@ -999,7 +1036,7 @@ class MatlabBridge:
 
         self._logger.info("MatlabBridge", "execution_mode_set_deprecated", {
             "mode": mode,
-            "primary_agent": Agent.default().name if Agent.default() else ""
+            "primary_agent": Agent.default_name()
         })
 
     def get_execution_mode(self) -> str:
@@ -1011,10 +1048,10 @@ class MatlabBridge:
         Returns:
             Mode string ('plan', 'prompt', 'auto', 'bypass')
         """
-        current_agent = Agent.default()
+        current_agent_name = Agent.default_name()
         settings = Permission.get_global_settings()
 
-        if current_agent and current_agent.name == 'plan':
+        if current_agent_name == 'plan':
             return 'plan'
         elif settings.bypass_mode:
             return 'bypass'
@@ -1025,8 +1062,7 @@ class MatlabBridge:
 
     def is_plan_mode(self) -> bool:
         """Check if currently using the plan agent."""
-        current_agent = Agent.default()
-        return current_agent is not None and current_agent.name == 'plan'
+        return Agent.default_name() == 'plan'
 
     def is_bypass_mode(self) -> bool:
         """Check if bypass mode is enabled."""
@@ -1428,3 +1464,265 @@ class MatlabBridge:
             result['message'] = f'Installation error: {str(e)}'
 
         return result
+
+    # =========================================================================
+    # Checkpoint System (Conversation Undo/Redo)
+    # =========================================================================
+
+    def _init_checkpoint_system(self) -> None:
+        """Initialize checkpoint system storage."""
+        if not hasattr(self, '_checkpoints'):
+            self._checkpoints: Dict[str, List[Dict[str, Any]]] = {}  # tab_id -> checkpoints
+            self._checkpoint_index: Dict[str, int] = {}  # tab_id -> current index
+            self._max_checkpoints = 20  # Maximum checkpoints per tab
+
+    def create_checkpoint(
+        self,
+        tab_id: str,
+        label: str = ""
+    ) -> Dict[str, Any]:
+        """Create a checkpoint of the current conversation state.
+
+        Checkpoints store conversation state at key moments, allowing
+        users to "undo" back to a previous state if the AI response
+        goes off-track.
+
+        Note: Per user preference, this only stores conversation state,
+        not workspace variables or file changes.
+
+        Args:
+            tab_id: Tab to checkpoint
+            label: Optional label for the checkpoint
+
+        Returns:
+            Dict with checkpoint_id and timestamp
+        """
+        self._init_checkpoint_system()
+
+        if tab_id not in self._tab_states:
+            return {"error": "Tab not found", "checkpoint_id": ""}
+
+        state = self._tab_states[tab_id]
+
+        # Create checkpoint
+        import copy
+        import uuid
+
+        checkpoint = {
+            "id": f"ckpt_{uuid.uuid4().hex[:8]}",
+            "timestamp": time.time(),
+            "label": label or f"Checkpoint at message {len(state.messages)}",
+            "message_count": len(state.messages),
+            "messages": copy.deepcopy(state.messages),
+            "agent_name": self.get_current_agent_name(),
+            "scroll_position": state.scroll_position,
+        }
+
+        # Initialize tab checkpoint list if needed
+        if tab_id not in self._checkpoints:
+            self._checkpoints[tab_id] = []
+            self._checkpoint_index[tab_id] = -1
+
+        # Truncate any checkpoints after current index (new branch)
+        current_idx = self._checkpoint_index[tab_id]
+        if current_idx < len(self._checkpoints[tab_id]) - 1:
+            self._checkpoints[tab_id] = self._checkpoints[tab_id][:current_idx + 1]
+
+        # Add new checkpoint
+        self._checkpoints[tab_id].append(checkpoint)
+        self._checkpoint_index[tab_id] = len(self._checkpoints[tab_id]) - 1
+
+        # Enforce max checkpoints (remove oldest)
+        while len(self._checkpoints[tab_id]) > self._max_checkpoints:
+            self._checkpoints[tab_id].pop(0)
+            self._checkpoint_index[tab_id] -= 1
+
+        self._logger.info("MatlabBridge", "checkpoint_created", {
+            "tab_id": tab_id,
+            "checkpoint_id": checkpoint["id"],
+            "message_count": checkpoint["message_count"],
+            "total_checkpoints": len(self._checkpoints[tab_id]),
+        })
+
+        return {
+            "checkpoint_id": checkpoint["id"],
+            "timestamp": checkpoint["timestamp"],
+            "label": checkpoint["label"],
+        }
+
+    def restore_checkpoint(
+        self,
+        tab_id: str,
+        checkpoint_id: str
+    ) -> Dict[str, Any]:
+        """Restore conversation state to a checkpoint.
+
+        Args:
+            tab_id: Tab to restore
+            checkpoint_id: ID of checkpoint to restore to
+
+        Returns:
+            Dict with success status and restored message count
+        """
+        self._init_checkpoint_system()
+
+        if tab_id not in self._checkpoints:
+            return {"success": False, "error": "No checkpoints for this tab"}
+
+        # Find checkpoint by ID
+        checkpoint = None
+        checkpoint_idx = -1
+        for i, ckpt in enumerate(self._checkpoints[tab_id]):
+            if ckpt["id"] == checkpoint_id:
+                checkpoint = ckpt
+                checkpoint_idx = i
+                break
+
+        if not checkpoint:
+            return {"success": False, "error": "Checkpoint not found"}
+
+        if tab_id not in self._tab_states:
+            return {"success": False, "error": "Tab not found"}
+
+        # Restore state
+        import copy
+        state = self._tab_states[tab_id]
+        state.messages = copy.deepcopy(checkpoint["messages"])
+        state.scroll_position = checkpoint.get("scroll_position", 0)
+
+        # Update checkpoint index
+        self._checkpoint_index[tab_id] = checkpoint_idx
+
+        self._logger.info("MatlabBridge", "checkpoint_restored", {
+            "tab_id": tab_id,
+            "checkpoint_id": checkpoint_id,
+            "message_count": len(state.messages),
+        })
+
+        return {
+            "success": True,
+            "message_count": len(state.messages),
+            "checkpoint_label": checkpoint["label"],
+        }
+
+    def undo_checkpoint(self, tab_id: str) -> Dict[str, Any]:
+        """Undo to the previous checkpoint.
+
+        Args:
+            tab_id: Tab to undo
+
+        Returns:
+            Dict with success status and checkpoint info
+        """
+        self._init_checkpoint_system()
+
+        if tab_id not in self._checkpoints or not self._checkpoints[tab_id]:
+            return {"success": False, "error": "No checkpoints available"}
+
+        current_idx = self._checkpoint_index.get(tab_id, -1)
+        if current_idx <= 0:
+            return {"success": False, "error": "Already at oldest checkpoint"}
+
+        # Go to previous checkpoint
+        new_idx = current_idx - 1
+        checkpoint = self._checkpoints[tab_id][new_idx]
+
+        return self.restore_checkpoint(tab_id, checkpoint["id"])
+
+    def redo_checkpoint(self, tab_id: str) -> Dict[str, Any]:
+        """Redo to the next checkpoint.
+
+        Args:
+            tab_id: Tab to redo
+
+        Returns:
+            Dict with success status and checkpoint info
+        """
+        self._init_checkpoint_system()
+
+        if tab_id not in self._checkpoints or not self._checkpoints[tab_id]:
+            return {"success": False, "error": "No checkpoints available"}
+
+        current_idx = self._checkpoint_index.get(tab_id, -1)
+        max_idx = len(self._checkpoints[tab_id]) - 1
+
+        if current_idx >= max_idx:
+            return {"success": False, "error": "Already at newest checkpoint"}
+
+        # Go to next checkpoint
+        new_idx = current_idx + 1
+        checkpoint = self._checkpoints[tab_id][new_idx]
+
+        return self.restore_checkpoint(tab_id, checkpoint["id"])
+
+    def list_checkpoints(self, tab_id: str) -> List[Dict[str, Any]]:
+        """List all checkpoints for a tab.
+
+        Args:
+            tab_id: Tab to list checkpoints for
+
+        Returns:
+            List of checkpoint info dicts
+        """
+        self._init_checkpoint_system()
+
+        if tab_id not in self._checkpoints:
+            return []
+
+        current_idx = self._checkpoint_index.get(tab_id, -1)
+
+        return [
+            {
+                "id": ckpt["id"],
+                "timestamp": ckpt["timestamp"],
+                "label": ckpt["label"],
+                "message_count": ckpt["message_count"],
+                "is_current": i == current_idx,
+            }
+            for i, ckpt in enumerate(self._checkpoints[tab_id])
+        ]
+
+    def clear_checkpoints(self, tab_id: str) -> bool:
+        """Clear all checkpoints for a tab.
+
+        Args:
+            tab_id: Tab to clear checkpoints for
+
+        Returns:
+            True if checkpoints were cleared
+        """
+        self._init_checkpoint_system()
+
+        if tab_id in self._checkpoints:
+            del self._checkpoints[tab_id]
+        if tab_id in self._checkpoint_index:
+            del self._checkpoint_index[tab_id]
+
+        return True
+
+    # =========================================================================
+    # Intervention System (Plan Mode Execution Intent)
+    # =========================================================================
+
+    def get_pending_intervention(self) -> Optional[Dict[str, Any]]:
+        """Get pending intervention (e.g., execution intent in Plan mode).
+
+        Returns:
+            Intervention dict or None if no intervention pending
+        """
+        # For now, this is a placeholder for the execution intent detection
+        # that would be populated when Plan mode detects code that should
+        # be executed but can't in plan mode
+        return getattr(self, '_pending_intervention', None)
+
+    def set_pending_intervention(self, intervention: Dict[str, Any]) -> None:
+        """Set a pending intervention for the UI to handle.
+
+        Args:
+            intervention: Dict with type, message, and other info
+        """
+        self._pending_intervention = intervention
+
+    def dismiss_intervention(self) -> None:
+        """Dismiss the pending intervention."""
+        self._pending_intervention = None

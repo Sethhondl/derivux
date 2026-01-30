@@ -1,35 +1,8 @@
-/* Code Block Styles - MATLAB Theme Support */
+/**
+ * Code Blocks - Code display, syntax highlighting
+ */
 
-/* Light theme code colors */
-:root {
-    --code-bg: #f6f8fa;
-    --code-header-bg: #eaecef;
-    --code-result-bg: #f6f8fa;
-    --syntax-keyword: #0000ff;
-    --syntax-function: #795e26;
-    --syntax-string: #a31515;
-    --syntax-number: #098658;
-    --syntax-comment: #008000;
-    --syntax-builtin: #267f99;
-    --syntax-operator: #1e1e1e;
-    --syntax-variable: #001080;
-}
-
-/* Dark theme code colors */
-[data-theme="dark"] {
-    --code-bg: #161b22;
-    --code-header-bg: #21262d;
-    --code-result-bg: #161b22;
-    --syntax-keyword: #569cd6;
-    --syntax-function: #dcdcaa;
-    --syntax-string: #ce9178;
-    --syntax-number: #b5cea8;
-    --syntax-comment: #6a9955;
-    --syntax-builtin: #4ec9b0;
-    --syntax-operator: #d4d4d4;
-    --syntax-variable: #9cdcfe;
-}
-
+/* Code Block Container */
 .code-block-container {
     margin: 12px 0;
     border-radius: 6px;
@@ -38,6 +11,7 @@
     border: 1px solid var(--border-color);
 }
 
+/* Code Header */
 .code-header {
     display: flex;
     justify-content: space-between;
@@ -55,6 +29,7 @@
     letter-spacing: 0.3px;
 }
 
+/* Code Action Buttons */
 .code-actions {
     display: flex;
     gap: 4px;
@@ -106,6 +81,7 @@
     background-color: var(--accent-hover);
 }
 
+/* Code Display */
 pre {
     margin: 0;
     padding: 12px;
@@ -131,7 +107,7 @@ code:not(pre code) {
     color: var(--accent-color);
 }
 
-/* Code execution result */
+/* Code Execution Result */
 .code-result {
     margin-top: 0;
     border-top: 1px solid var(--border-color);
@@ -171,7 +147,7 @@ code:not(pre code) {
     color: var(--error-color);
 }
 
-/* Loading state for code execution */
+/* Loading State */
 .code-loading {
     display: flex;
     align-items: center;
@@ -190,11 +166,7 @@ code:not(pre code) {
     animation: spin 0.8s linear infinite;
 }
 
-@keyframes spin {
-    to { transform: rotate(360deg); }
-}
-
-/* Syntax highlighting - uses CSS variables for theme support */
+/* Syntax Highlighting */
 .hljs-keyword {
     color: var(--syntax-keyword);
 }

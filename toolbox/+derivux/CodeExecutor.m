@@ -278,15 +278,44 @@ classdef CodeExecutor < handle
     methods (Access = private)
         function result = executeWithTimeout(obj, code)
             %EXECUTEWITHTIMEOUT Execute code with timeout protection
+            %
+            %   Uses assignin to safely pass the code string to the target
+            %   workspace, avoiding issues with:
+            %   - Single quotes in code (escaping issues)
+            %   - Format specifiers like %s, %d (sprintf confusion)
+            %   - Large code strings (sprintf buffer limits)
+            %
+            %   Flow:
+            %   1. Create unique temp variable name
+            %   2. assignin() to put code string in target workspace
+            %   3. evalin() to evaluate the temp variable's content
+            %   4. Clean up the temp variable
 
-            % For R2025b+, we can use futures/parfeval for timeout
-            % For now, use direct execution with try-catch
-            % TODO: Implement proper timeout using parfeval if PCT available
+            % Generate unique temp variable name to avoid collisions
+            tempVar = ['__derivux_code_' num2str(randi(1e9))];
 
-            % Capture output
-            result = evalc(sprintf('evalin(''%s'', code)', obj.ExecutionWorkspace));
+            try
+                % Assign the code string to temp variable in target workspace
+                % This avoids all string escaping issues
+                assignin(obj.ExecutionWorkspace, tempVar, code);
 
-            % Clean up result
+                % Execute: get the content of the temp variable and eval it
+                % evalc captures output; evalin runs in target workspace
+                result = evalc(['evalin(''' obj.ExecutionWorkspace ''', ' tempVar ')']);
+
+                % Clean up the temp variable
+                evalin(obj.ExecutionWorkspace, ['clear ' tempVar]);
+            catch ME
+                % Clean up on error (best effort)
+                try
+                    evalin(obj.ExecutionWorkspace, ['clear ' tempVar]);
+                catch
+                    % Ignore cleanup errors
+                end
+                rethrow(ME);
+            end
+
+            % Clean up result (remove leading/trailing whitespace)
             result = strtrim(result);
         end
 

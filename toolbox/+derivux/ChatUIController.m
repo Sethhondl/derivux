@@ -328,6 +328,14 @@ classdef ChatUIController < handle
                     case 'setBypassMode'
                         obj.handleSetBypassMode(eventData);
 
+                    % Inline options selection
+                    case 'optionSelected'
+                        obj.handleOptionSelected(eventData);
+
+                    % Doom loop action selection
+                    case 'doomLoopAction'
+                        obj.handleDoomLoopAction(eventData);
+
                     otherwise
                         warning('ChatUIController:UnknownEvent', ...
                             'Unknown JS event: %s', eventName);
@@ -373,8 +381,8 @@ classdef ChatUIController < handle
             [processedMessage, hasContext] = obj.processContextCommand(message);
             message = processedMessage;
 
-            % Add user message to history
-            obj.addMessage('user', message);
+            % NOTE: User message display is handled by JavaScript (Input.js)
+            % before sending to MATLAB. We only persist to Python state here.
 
             % Persist user message to Python state (source of truth)
             if ~isempty(obj.PythonBridge) && ~isempty(obj.InitiatingTabId)
@@ -516,6 +524,12 @@ classdef ChatUIController < handle
                                 % Show tool use indicator
                                 toolName = char(item.name);
                                 obj.sendStreamChunk(sprintf('\n[Using tool: %s]\n', toolName));
+                            case 'options'
+                                % Inline options - send to JavaScript to render buttons
+                                obj.sendInlineOptions(item);
+                            case 'doom_loop'
+                                % Doom loop detected - show warning to user
+                                obj.handleDoomLoop(item);
                         end
 
                         % Reset activity timeout on any content received
@@ -584,6 +598,195 @@ classdef ChatUIController < handle
             end
 
             obj.sendToJS('showImage', imageData);
+        end
+
+        function sendInlineOptions(obj, item)
+            %SENDINLINEOPTIONS Send inline options to JavaScript for rendering
+            %
+            %   item: struct with 'options' array and optional 'style' field
+            %
+            %   Each option in the array has: id, label, description
+
+            optionsData = struct();
+
+            % Convert Python list to MATLAB cell array
+            if isfield(item, 'options')
+                pyOptions = item.options;
+                if isa(pyOptions, 'py.list')
+                    optionsList = cell(pyOptions);
+                    matlabOptions = {};
+                    for i = 1:length(optionsList)
+                        opt = optionsList{i};
+                        if isa(opt, 'py.dict')
+                            opt = obj.pyDictToStruct(opt);
+                        end
+                        matlabOptions{end+1} = struct(...
+                            'id', char(opt.id), ...
+                            'label', char(opt.label), ...
+                            'description', char(opt.description));
+                    end
+                    optionsData.options = matlabOptions;
+                else
+                    optionsData.options = {};
+                end
+            else
+                optionsData.options = {};
+            end
+
+            % Copy style if present
+            if isfield(item, 'style')
+                optionsData.style = char(item.style);
+            else
+                optionsData.style = 'buttons';
+            end
+
+            obj.Logger.info('ChatUIController', 'sending_inline_options', struct(...
+                'option_count', length(optionsData.options)));
+
+            obj.sendToJS('showInlineOptions', optionsData);
+        end
+
+        function handleDoomLoop(obj, item)
+            %HANDLEDOOMLOOP Handle doom loop detection from Python
+            %
+            %   When Claude is stuck repeating the same tool call, this
+            %   pauses the stream and prompts the user for action.
+            %
+            %   item: struct with 'tool_name', 'args', 'count', 'message'
+
+            % Extract doom loop info
+            toolName = '';
+            count = 0;
+            message = 'Claude appears to be stuck in a loop.';
+
+            if isfield(item, 'tool_name')
+                toolName = char(item.tool_name);
+            end
+            if isfield(item, 'count')
+                count = double(item.count);
+            end
+            if isfield(item, 'message')
+                message = char(item.message);
+            end
+
+            obj.Logger.warn('ChatUIController', 'doom_loop_detected', struct(...
+                'tool_name', toolName, ...
+                'count', count));
+
+            % Add warning message to stream
+            warningText = sprintf('\n\n⚠️ **Loop Detected**\n%s\n\n', message);
+            obj.sendStreamChunk(warningText);
+
+            % Create options for the user
+            doomOptions = {
+                struct('id', 'retry', 'label', 'Retry', 'description', 'Clear loop state and try again'), ...
+                struct('id', 'skip', 'label', 'Skip', 'description', 'Skip this tool and continue'), ...
+                struct('id', 'stop', 'label', 'Stop', 'description', 'Stop the conversation')
+            };
+
+            optionsData = struct(...
+                'options', {doomOptions}, ...
+                'style', 'buttons', ...
+                'isDoomLoop', true, ...
+                'toolName', toolName);
+
+            obj.sendToJS('showDoomLoopOptions', optionsData);
+        end
+
+        function handleOptionSelected(obj, eventData)
+            %HANDLEOPTIONSELECTED Handle inline option selection from JavaScript
+            %
+            %   When user clicks an inline option button, this sends the
+            %   selection as a user message to continue the conversation.
+
+            try
+                if ~isfield(eventData, 'optionLabel')
+                    return;
+                end
+
+                optionLabel = char(eventData.optionLabel);
+                optionId = '';
+                tabId = '';
+
+                if isfield(eventData, 'optionId')
+                    optionId = char(eventData.optionId);
+                end
+                if isfield(eventData, 'tabId')
+                    tabId = char(eventData.tabId);
+                end
+
+                obj.Logger.info('ChatUIController', 'option_selected', struct(...
+                    'option_id', optionId, ...
+                    'option_label', optionLabel, ...
+                    'tab_id', tabId));
+
+                % Send the option label as a user message to continue conversation
+                % Create a synthetic user message event
+                syntheticData = struct(...
+                    'content', optionLabel, ...
+                    'tabId', tabId);
+
+                obj.onUserMessage(syntheticData);
+
+            catch ME
+                obj.Logger.warn('ChatUIController', 'option_selected_error', struct(...
+                    'error', ME.message));
+            end
+        end
+
+        function handleDoomLoopAction(obj, eventData)
+            %HANDLEDOOMLOOPACTION Handle user's response to doom loop detection
+            %
+            %   When user selects an action for the doom loop (retry, skip, stop),
+            %   this notifies Python and handles the response accordingly.
+
+            try
+                action = 'retry';  % Default to retry
+                if isfield(eventData, 'action')
+                    action = char(eventData.action);
+                end
+
+                obj.Logger.info('ChatUIController', 'doom_loop_action', struct(...
+                    'action', action));
+
+                % Handle the action
+                switch action
+                    case 'retry'
+                        % Clear doom loop state and continue
+                        obj.sendStreamChunk(newline + '_[Retrying...]_' + newline);
+                        % Python will handle clearing the loop state
+
+                    case 'skip'
+                        % Skip this tool call
+                        obj.sendStreamChunk(newline + '_[Skipping tool call...]_' + newline);
+
+                    case 'stop'
+                        % Stop the conversation
+                        obj.sendStreamChunk(newline + '_[Conversation stopped by user]_' + newline);
+
+                        % Stop polling and end streaming
+                        obj.stopPolling();
+                        obj.endStreaming();
+
+                        % Interrupt the Python process
+                        if ~isempty(obj.PythonBridge)
+                            try
+                                obj.PythonBridge.interrupt_process();
+                            catch ME
+                                obj.Logger.warn('ChatUIController', 'doom_loop_stop_error', struct(...
+                                    'error', ME.message));
+                            end
+                        end
+                        return;
+                end
+
+                % For retry and skip, notify Python but continue
+                % The processor will handle the action based on the callback
+
+            catch ME
+                obj.Logger.warn('ChatUIController', 'doom_loop_action_error', struct(...
+                    'error', ME.message));
+            end
         end
 
         function onRunCode(obj, data)
@@ -664,15 +867,15 @@ classdef ChatUIController < handle
 
             % Log result
             if isError
-                obj.Logger.warn('ChatUIController', 'code_execution_error', struct(...
+                obj.Logger.warnTimed('ChatUIController', 'code_execution_error', struct(...
                     'block_id', data.blockId, ...
                     'error_message', result), ...
-                    'DurationMs', elapsedMs);
+                    elapsedMs);
             else
-                obj.Logger.info('ChatUIController', 'code_execution_complete', struct(...
+                obj.Logger.infoTimed('ChatUIController', 'code_execution_complete', struct(...
                     'block_id', data.blockId, ...
                     'result_length', strlength(result)), ...
-                    'DurationMs', elapsedMs);
+                    elapsedMs);
             end
 
             % Send result back to UI
@@ -1180,10 +1383,15 @@ classdef ChatUIController < handle
 
                 % Switch Python to the specified agent (not toggle!)
                 % The UI already toggled, so we sync Python to match
+                isPending = false;
                 if ~isempty(obj.PythonBridge)
                     try
                         % Use switch_agent to set the specific agent
-                        obj.PythonBridge.switch_agent(agentName);
+                        % Returns struct with 'success' and 'pending' fields
+                        result = obj.PythonBridge.switch_agent(agentName);
+                        if isstruct(result) && isfield(result, 'pending')
+                            isPending = logical(result.pending);
+                        end
                     catch ME
                         obj.Logger.warn('ChatUIController', 'switch_agent_python_error', struct(...
                             'error', ME.message));
@@ -1196,7 +1404,15 @@ classdef ChatUIController < handle
                 settings.save();
 
                 obj.Logger.info('ChatUIController', 'agent_switched', struct(...
-                    'agent', agentName));
+                    'agent', agentName, ...
+                    'pending', isPending));
+
+                % Notify UI if mode change is pending
+                if isPending
+                    obj.sendToJS('agentPending', struct(...
+                        'agent', agentName, ...
+                        'message', 'Mode change will take effect on next message'));
+                end
 
                 % Update status bar
                 obj.updateStatusBar();

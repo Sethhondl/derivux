@@ -4,32 +4,156 @@ Derivux MATLAB Integration - Python Core
 This package provides the core functionality for Derivux integration,
 designed to be called from MATLAB via py.derivux.* syntax.
 
-Uses the Claude Agent SDK for native tool support when available.
+Architecture:
+- core/: Event bus, state management, named errors
+- engine/: MATLAB Engine pooling, async execution, workspace management
+- tool/: Tool base class, context, registry
+- matlab/: MATLAB-specific tools (execute, workspace, intelligence)
+- simulink/: Simulink tools (model, layout, capture, hierarchy, simulation)
+- session/: Claude SDK session management
+- agent/: Agent registry and routing
+- permission/: Permission system
+
+Requires the Claude Agent SDK for native tool support.
 """
 
-from .process_manager import ClaudeProcessManager
-from .agent_manager import AgentManager
+# ============================================================================
+# Core Exports
+# ============================================================================
 from .bridge import MatlabBridge
-from .matlab_engine import get_engine, stop_engine, MatlabEngineWrapper
 
-# Try to import agent (requires claude-agent-sdk)
+# Check SDK availability
 try:
-    from .agent import MatlabAgent, run_query_sync
+    from claude_agent_sdk import ClaudeAgentOptions
     AGENT_SDK_AVAILABLE = True
 except ImportError:
     AGENT_SDK_AVAILABLE = False
-    MatlabAgent = None
-    run_query_sync = None
 
-__version__ = "0.1.0"
+# ============================================================================
+# New Architecture Exports
+# ============================================================================
+
+# Core infrastructure
+from .core import (
+    # Event bus
+    EventBus,
+    Events,
+    get_system_bus,
+    get_ui_bus,
+    # State management
+    AppState,
+    SessionState,
+    EngineState,
+    SessionStatus,
+    EngineStatus,
+    get_store,
+    update_session,
+    update_engine,
+    # Errors
+    DerivuxError,
+    SessionError,
+    ToolError,
+    AgentError,
+)
+
+# Engine (new async MATLAB integration)
+from .engine import (
+    # Executor
+    MatlabExecutor,
+    MATLAB_AVAILABLE,
+    # Pool
+    MatlabEnginePool,
+    get_engine_pool,
+    initialize_pool,
+    shutdown_pool,
+    # Workspace
+    WorkspaceManager,
+    VariableInfo,
+    WorkspaceChanges,
+    # Errors
+    MatlabError,
+    MatlabExecutionError,
+    MatlabTimeoutError,
+    MatlabConnectionError,
+    SimulinkError,
+)
+
+# Tool system
+from .tool import (
+    # Registry (existing)
+    Tool,
+    ToolDefinition,
+    # New base class
+    ToolBase,
+    ToolCategory,
+    ToolResult,
+    ToolContext,
+    ToolContextBuilder,
+)
+
+# Streaming
+from .streaming import (
+    StreamManager,
+    StreamEvent,
+    StreamEventType,
+    get_stream_manager,
+)
+
+# ============================================================================
+# Version
+# ============================================================================
+__version__ = "0.2.0"
+
+# ============================================================================
+# All exports
+# ============================================================================
 __all__ = [
-    "ClaudeProcessManager",
-    "AgentManager",
+    # Core exports
     "MatlabBridge",
-    "MatlabEngineWrapper",
-    "get_engine",
-    "stop_engine",
-    "MatlabAgent",
-    "run_query_sync",
     "AGENT_SDK_AVAILABLE",
+    # Core
+    "EventBus",
+    "Events",
+    "get_system_bus",
+    "get_ui_bus",
+    "AppState",
+    "SessionState",
+    "EngineState",
+    "SessionStatus",
+    "EngineStatus",
+    "get_store",
+    "update_session",
+    "update_engine",
+    "DerivuxError",
+    "SessionError",
+    "ToolError",
+    "AgentError",
+    # Engine
+    "MatlabExecutor",
+    "MATLAB_AVAILABLE",
+    "MatlabEnginePool",
+    "get_engine_pool",
+    "initialize_pool",
+    "shutdown_pool",
+    "WorkspaceManager",
+    "VariableInfo",
+    "WorkspaceChanges",
+    "MatlabError",
+    "MatlabExecutionError",
+    "MatlabTimeoutError",
+    "MatlabConnectionError",
+    "SimulinkError",
+    # Tool
+    "Tool",
+    "ToolDefinition",
+    "ToolBase",
+    "ToolCategory",
+    "ToolResult",
+    "ToolContext",
+    "ToolContextBuilder",
+    # Streaming
+    "StreamManager",
+    "StreamEvent",
+    "StreamEventType",
+    "get_stream_manager",
 ]

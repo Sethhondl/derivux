@@ -1,0 +1,315 @@
+/**
+ * Layout - App shell, header, tabs
+ */
+
+/* App Container */
+#app {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+}
+
+/* Bypass Mode Warning Banner */
+.bypass-warning-banner {
+    background-color: var(--error-color);
+    color: white;
+    text-align: center;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+/* Header */
+#header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 14px;
+    background-color: var(--bg-secondary);
+    border-bottom: 1px solid var(--border-color);
+}
+
+#header h1 {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: -0.2px;
+}
+
+#header-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+/* Header Buttons */
+#clear-btn,
+#settings-btn {
+    width: 32px;
+    height: 32px;
+    background-color: transparent;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.15s ease;
+}
+
+#clear-btn:hover,
+#settings-btn:hover {
+    background-color: var(--bg-tertiary);
+    color: var(--text-primary);
+    border-color: var(--text-secondary);
+}
+
+#clear-btn:active {
+    background-color: var(--error-color);
+    border-color: var(--error-color);
+    color: white;
+}
+
+#settings-btn:active {
+    background-color: var(--accent-color);
+    border-color: var(--accent-color);
+    color: white;
+}
+
+/* Tab Bar */
+#tab-bar {
+    display: flex;
+    align-items: center;
+    background-color: var(--bg-secondary);
+    border-bottom: 1px solid var(--border-color);
+    padding: 0 8px;
+    min-height: 36px;
+    overflow: hidden;
+}
+
+#tab-container {
+    display: flex;
+    flex: 1;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: 2px;
+    padding: 4px 0;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+}
+
+#tab-container::-webkit-scrollbar {
+    display: none;
+}
+
+/* Session Tab */
+.session-tab {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    background-color: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px 6px 0 0;
+    border-bottom: none;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    min-width: 80px;
+    max-width: 180px;
+    transition: all 0.15s ease;
+    position: relative;
+    margin-bottom: -1px;
+}
+
+.session-tab:hover {
+    background-color: var(--bg-primary);
+    color: var(--text-primary);
+}
+
+.session-tab.active {
+    background-color: var(--bg-primary);
+    color: var(--text-primary);
+    border-color: var(--accent-color);
+    border-bottom-color: var(--bg-primary);
+}
+
+.session-tab .tab-icon {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.session-tab .tab-label {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.session-tab .tab-close {
+    width: 16px;
+    height: 16px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    border-radius: 3px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: all 0.1s ease;
+    flex-shrink: 0;
+}
+
+.session-tab:hover .tab-close,
+.session-tab.active .tab-close {
+    opacity: 0.6;
+}
+
+.session-tab .tab-close:hover {
+    opacity: 1;
+    background-color: var(--error-color);
+    color: white;
+}
+
+/* Tab Status Icons */
+.tab-icon-ready {
+    background-color: var(--success-color);
+}
+
+.tab-icon-working {
+    background-color: var(--accent-color);
+    animation: pulse 1s ease-in-out infinite;
+}
+
+.tab-icon-attention {
+    background-color: var(--warning-color);
+    animation: pulse 2s ease-in-out infinite;
+}
+
+.tab-icon-unread {
+    background-color: var(--accent-color);
+    box-shadow: 0 0 0 2px var(--bg-primary), 0 0 0 4px var(--accent-color);
+}
+
+/* Tab Badge */
+.session-tab .tab-badge {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    min-width: 14px;
+    height: 14px;
+    background-color: var(--accent-color);
+    color: white;
+    font-size: 9px;
+    font-weight: 600;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 3px;
+}
+
+.session-tab .tab-badge:empty {
+    display: none;
+}
+
+/* New Tab Button */
+#new-tab-btn {
+    width: 28px;
+    height: 28px;
+    background-color: transparent;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 18px;
+    font-weight: 400;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.15s ease;
+    flex-shrink: 0;
+    margin-left: 6px;
+}
+
+#new-tab-btn:hover {
+    background-color: var(--bg-tertiary);
+    color: var(--text-primary);
+    border-color: var(--text-secondary);
+}
+
+#new-tab-btn:active {
+    background-color: var(--accent-color);
+    border-color: var(--accent-color);
+    color: white;
+}
+
+/* Input Area */
+#input-area {
+    padding: 10px 14px 12px;
+    background-color: var(--bg-secondary);
+    border-top: 1px solid var(--border-color);
+}
+
+#input-container {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+}
+
+#user-input {
+    flex: 1;
+    padding: 9px 12px;
+    background-color: var(--bg-input);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 13px;
+    resize: none;
+    min-height: 40px;
+    max-height: 180px;
+    transition: border-color 0.15s ease;
+}
+
+#user-input:focus {
+    outline: none;
+    border-color: var(--accent-color);
+}
+
+#user-input::placeholder {
+    color: var(--text-secondary);
+}
+
+#send-btn {
+    width: 40px;
+    height: 40px;
+    background-color: var(--accent-color);
+    border: none;
+    border-radius: 6px;
+    color: white;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.15s ease;
+    flex-shrink: 0;
+}
+
+#send-btn:hover:not(:disabled) {
+    background-color: var(--accent-hover);
+}
+
+#send-btn:disabled {
+    background-color: var(--bg-tertiary);
+    color: var(--text-secondary);
+    cursor: not-allowed;
+}

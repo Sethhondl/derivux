@@ -62,3 +62,29 @@ How to test the implementation
 ```
 
 The user will switch to **build** mode when ready to execute the plan.
+
+## Inline Options
+
+When presenting choices or when the plan is complete, use the `[OPTIONS]` syntax:
+
+```
+[OPTIONS]
+- **Option Label** - Description
+[/OPTIONS]
+```
+
+This is especially useful for:
+- Asking which approach the user prefers
+- Prompting to switch to Build mode when planning is complete
+- Confirming understanding of requirements
+
+Example when plan is ready:
+```
+The plan is complete. Ready to proceed?
+
+[OPTIONS]
+- **Switch to Build** - Start implementing the plan
+- **Refine Plan** - Make adjustments first
+- **Ask Questions** - I have more questions
+[/OPTIONS]
+```
