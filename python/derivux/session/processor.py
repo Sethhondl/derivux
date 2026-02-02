@@ -728,6 +728,12 @@ class SessionProcessor:
         if not self._client:
             raise RuntimeError("Session not started. Call start() first.")
 
+        self._logger.info("SessionProcessor", "query_start", {
+            "prompt_length": len(prompt),
+            "agent": self._current_agent_name,
+            "turn": self._turn_count,
+        })
+
         await self._client.query(prompt)
 
         # Accumulate text to check for inline options at the end
@@ -757,6 +763,12 @@ class SessionProcessor:
                             # Check for doom loop on tool_use blocks
                             tool_name = block.name
                             tool_args = block.input if hasattr(block, 'input') else {}
+
+                            # Log tool call at DEBUG level
+                            self._logger.debug("SessionProcessor", "tool_call_start", {
+                                "tool_name": tool_name,
+                                "has_args": bool(tool_args),
+                            })
 
                             is_doom_loop = self._doom_loop_state.record_tool_call(
                                 tool_name, tool_args
@@ -861,11 +873,10 @@ class SessionProcessor:
     def _extract_options(self, text: str) -> Tuple[str, Optional[Dict[str, Any]]]:
         """Extract [OPTIONS] block from AI text.
 
-        Parses markdown syntax like:
-        [OPTIONS]
-        - **Label** - Description
-        - **Another** - More info
-        [/OPTIONS]
+        Parses multiple markdown syntaxes:
+        - **Label** - Description (bullet + bold)
+        - Label - Description (bullet only)
+        Label - Description (no bullet, just lines)
 
         Args:
             text: Raw AI response text
@@ -879,30 +890,43 @@ class SessionProcessor:
         if not match:
             return text, None
 
-        # Parse markdown list items: - **Label** - Description
+        # Parse options from various formats
         options = []
         for line in match.group(1).strip().split('\n'):
             line = line.strip()
-            if line.startswith('- '):
-                # Parse: - **Label** - Description
-                # First, extract the content after "- "
-                content = line[2:]
-                # Try to parse: **Label** - Description
-                label_match = re.match(r'\*\*([^*]+)\*\*(?:\s*[-–—]\s*(.*))?', content)
-                if label_match:
-                    label = label_match.group(1).strip()
-                    desc = label_match.group(2).strip() if label_match.group(2) else ''
-                else:
-                    # Fallback: just use the whole thing as label
-                    parts = content.split(' - ', 1)
-                    label = parts[0].strip('*').strip()
-                    desc = parts[1] if len(parts) > 1 else ''
+            if not line:
+                continue
 
-                options.append({
-                    'id': re.sub(r'[^a-z0-9_]', '_', label.lower()),
-                    'label': label,
-                    'description': desc
-                })
+            # Remove leading bullet markers
+            content = line
+            if content.startswith('- '):
+                content = content[2:]
+            elif content.startswith('* '):
+                content = content[2:]
+            elif content.startswith('• '):
+                content = content[2:]
+
+            # Try to parse: **Label** - Description (bold format)
+            label_match = re.match(r'\*\*([^*]+)\*\*(?:\s*[-–—]\s*(.*))?', content)
+            if label_match:
+                label = label_match.group(1).strip()
+                desc = label_match.group(2).strip() if label_match.group(2) else ''
+            else:
+                # Fallback: Label - Description (plain format)
+                # Use the first " - " as separator
+                parts = content.split(' - ', 1)
+                label = parts[0].strip('*').strip()
+                desc = parts[1].strip() if len(parts) > 1 else ''
+
+            # Skip if no label was extracted
+            if not label:
+                continue
+
+            options.append({
+                'id': re.sub(r'[^a-z0-9_]', '_', label.lower()),
+                'label': label,
+                'description': desc
+            })
 
         # Remove the OPTIONS block from text
         cleaned = text[:match.start()] + text[match.end():]
