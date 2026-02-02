@@ -275,3 +275,15 @@
     z-index: 100;
     animation: slideIn 0.15s ease;
 }
+
+/* Tool Indicator - for [Using tool: ...] markers */
+.tool-indicator {
+    font-family: 'SF Mono', 'Monaco', 'Inconsolata', 'Menlo', monospace;
+    font-size: 0.85em;
+    color: var(--text-secondary);
+    background-color: var(--bg-tertiary);
+    padding: 4px 8px;
+    margin: 8px 0;
+    border-radius: 4px;
+    border-left: 3px solid var(--accent-color);
+}

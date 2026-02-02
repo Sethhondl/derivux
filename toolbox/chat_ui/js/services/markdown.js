@@ -183,6 +183,85 @@ var Markdown = (function() {
         };
     }
 
+    // Pattern for tool call markers
+    var TOOL_MARKER_PATTERN = /\[Using tool: [^\]]+\]/;
+
+    /**
+     * Check if text contains tool call markers
+     * @param {string} text - Text to check
+     * @returns {boolean} True if contains tool markers
+     */
+    function hasToolMarkers(text) {
+        return TOOL_MARKER_PATTERN.test(text);
+    }
+
+    /**
+     * Split text into tool markers and prose sections
+     * Returns array of {type: 'tool'|'prose', text: string}
+     * @param {string} text - Text to split
+     * @returns {Array} Array of parts with type and text
+     */
+    function splitByToolMarkers(text) {
+        var parts = [];
+        var pattern = /(\[Using tool: [^\]]+\])/g;
+        var lastIndex = 0;
+        var match;
+
+        while ((match = pattern.exec(text)) !== null) {
+            // Add prose before this marker
+            if (match.index > lastIndex) {
+                var prose = text.slice(lastIndex, match.index);
+                if (prose.trim()) {
+                    parts.push({ type: 'prose', text: prose });
+                }
+            }
+            // Add the tool marker
+            parts.push({ type: 'tool', text: match[1] });
+            lastIndex = pattern.lastIndex;
+        }
+
+        // Add remaining prose
+        if (lastIndex < text.length) {
+            var remaining = text.slice(lastIndex);
+            if (remaining.trim()) {
+                parts.push({ type: 'prose', text: remaining });
+            }
+        }
+
+        return parts;
+    }
+
+    /**
+     * Parse with tool marker awareness
+     * Tool markers get simple styling, prose gets full markdown
+     * @param {string} text - Markdown text with possible tool markers
+     * @returns {string} HTML with tool indicators styled differently
+     */
+    function parseHybrid(text) {
+        if (!text) return '';
+
+        // If no tool markers, use regular parse
+        if (!hasToolMarkers(text)) {
+            return parse(text);
+        }
+
+        var parts = splitByToolMarkers(text);
+        var html = '';
+
+        for (var i = 0; i < parts.length; i++) {
+            var part = parts[i];
+            if (part.type === 'tool') {
+                // Simple styling for tool markers - no markdown parsing
+                html += '<div class="tool-indicator">' + escapeHtml(part.text) + '</div>';
+            } else {
+                // Full markdown for prose
+                html += parse(part.text);
+            }
+        }
+
+        return html;
+    }
+
     /**
      * Extract plain text from markdown (for search, etc.)
      * @param {string} markdown - Markdown text
@@ -211,6 +290,8 @@ var Markdown = (function() {
     // Public API
     return {
         parse: parse,
+        parseHybrid: parseHybrid,
+        splitByToolMarkers: splitByToolMarkers,
         append: append,
         escapeHtml: escapeHtml,
         createCodeBlockHTML: createCodeBlockHTML,

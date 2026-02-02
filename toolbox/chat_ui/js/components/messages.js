@@ -36,6 +36,12 @@ var Messages = (function() {
      * @param {Object} data - Event data
      */
     function handleStreamStart(data) {
+        if (typeof Logger !== 'undefined') {
+            Logger.debug('Messages', 'stream_start', {
+                tabId: SessionManager ? SessionManager.getActiveTabId() : null
+            });
+        }
+
         State.set('chat.isStreaming', true);
         State.set('chat.streamContent', '');
         State.set('chat.streamImages', []);
@@ -54,6 +60,14 @@ var Messages = (function() {
         var newContent = currentContent + data.text;
         State.set('chat.streamContent', newContent);
 
+        // Log at TRACE level (very verbose)
+        if (typeof Logger !== 'undefined') {
+            Logger.trace('Messages', 'stream_chunk', {
+                chunkLength: data.text.length,
+                totalLength: newContent.length
+            });
+        }
+
         appendToStreaming(data.text, newContent);
     }
 
@@ -61,6 +75,15 @@ var Messages = (function() {
      * Handle stream end event
      */
     function handleStreamEnd() {
+        var finalContent = State.get('chat.streamContent', '');
+
+        if (typeof Logger !== 'undefined') {
+            Logger.debug('Messages', 'stream_end', {
+                finalLength: finalContent.length
+            });
+            Logger.clearTraceId();  // Clear trace ID when stream ends
+        }
+
         finalizeStreaming();
 
         State.set('chat.isStreaming', false);
@@ -134,18 +157,32 @@ var Messages = (function() {
     }
 
     /**
+     * Strip [OPTIONS]...[/OPTIONS] block from content
+     * This markup is redundant since options are rendered as buttons separately
+     * @param {string} content - Raw content
+     * @returns {string} Content with OPTIONS block removed
+     */
+    function stripOptionsMarkup(content) {
+        if (!content) return content;
+        return content.replace(/\[OPTIONS\][\s\S]*?\[\/OPTIONS\]/g, '').trim();
+    }
+
+    /**
      * Add an assistant message to the chat
      * @param {string} content - Message content (markdown)
      */
     function addAssistantMessage(content) {
         if (!historyEl) return;
 
+        // Strip [OPTIONS] markup - buttons are rendered separately
+        var cleanContent = stripOptionsMarkup(content);
+
         var messageDiv = document.createElement('div');
         messageDiv.className = 'message assistant';
 
         var contentDiv = document.createElement('div');
         contentDiv.className = 'message-content';
-        contentDiv.innerHTML = Markdown.parse(content);
+        contentDiv.innerHTML = Markdown.parseHybrid(cleanContent);
 
         messageDiv.appendChild(contentDiv);
         historyEl.appendChild(messageDiv);
@@ -242,6 +279,14 @@ var Messages = (function() {
             // Remove cursor
             var cursor = textDiv.querySelector('.streaming-cursor');
             if (cursor) cursor.remove();
+
+            // Use raw accumulated text from State (preserves markdown structure)
+            // textContent loses markdown syntax that was already converted to HTML during streaming
+            // Fallback to textContent if state is unavailable
+            var currentText = State.get('chat.streamContent', '') || textDiv.textContent || '';
+            var cleanText = stripOptionsMarkup(currentText);
+            // Tool markers get simple styling, prose gets full markdown
+            textDiv.innerHTML = Markdown.parseHybrid(cleanText);
         }
 
         // Process code blocks
@@ -387,36 +432,136 @@ var Messages = (function() {
     }
 
     /**
-     * Rebuild messages from array
-     * @param {Array} messages - Message array
+     * Rebuild messages from session data
+     * This is the primary method for rendering messages from Python.
+     * Python now stores question groups (options) in messages, so they persist across tab switches.
+     * @param {Object} sessionData - Session data with messages array
      */
-    function rebuildFromMessages(messages) {
+    function rebuildFromSession(sessionData) {
         if (!historyEl) return;
 
-        // Deduplicate messages by ID
-        var deduped = Storage.deduplicateMessages(messages);
+        var messages = sessionData.messages || [];
 
         // Clear and rebuild
         clear();
 
-        for (var i = 0; i < deduped.length; i++) {
-            var msg = deduped[i];
+        if (messages.length === 0) {
+            showWelcome();
+            return;
+        }
+
+        for (var i = 0; i < messages.length; i++) {
+            var msg = messages[i];
             if (msg.role === 'user') {
                 addUserMessage(msg.content);
             } else if (msg.role === 'assistant') {
                 addAssistantMessage(msg.content);
 
-                // Restore inline options if present
-                if (msg.inlineOptions) {
+                // Render images if present
+                if (msg.images && msg.images.length > 0) {
+                    for (var j = 0; j < msg.images.length; j++) {
+                        renderImage(msg.images[j]);
+                    }
+                }
+
+                // Render question groups (from Python)
+                var qg = msg.questionGroups;
+                if (qg && typeof Options !== 'undefined') {
+                    // Handle both array and single object (MATLAB 1x1 struct becomes object)
+                    var qgArray;
+                    if (Array.isArray(qg)) {
+                        qgArray = qg;
+                    } else if (typeof qg === 'object' && qg !== null && qg.questionId) {
+                        // Single question group came as object, wrap in array
+                        qgArray = [qg];
+                    } else if (typeof qg === 'object' && qg !== null) {
+                        // Might be object with numeric keys from cell array serialization
+                        qgArray = Object.values(qg);
+                    } else {
+                        qgArray = [];
+                    }
+
+                    for (var k = 0; k < qgArray.length; k++) {
+                        var qgItem = qgArray[k];
+                        if (qgItem && qgItem.questionId) {
+                            Options.renderQuestionGroup(qgItem, qgItem.selectedId);
+                        }
+                    }
+                }
+
+                // Legacy support: Restore inline options if present (old format)
+                // This handles messages created before the Python storage migration
+                if (msg.inlineOptions && typeof Options !== 'undefined') {
                     Options.appendOptions(msg.inlineOptions, msg.inlineOptions.selectedOptionId);
                 }
 
-                // Restore doom loop options if present
-                if (msg.doomLoopOptions) {
+                // Legacy support: Restore doom loop options if present
+                if (msg.doomLoopOptions && typeof Options !== 'undefined') {
                     Options.appendDoomLoopOptions(msg.doomLoopOptions, msg.doomLoopOptions.selectedOptionId);
                 }
             }
         }
+
+        // Scroll to saved position or bottom
+        if (sessionData.scrollPosition) {
+            scrollTo(sessionData.scrollPosition);
+        } else {
+            scrollToBottom();
+        }
+    }
+
+    /**
+     * Rebuild messages from array (legacy support)
+     * @param {Array} messages - Message array
+     */
+    function rebuildFromMessages(messages) {
+        rebuildFromSession({ messages: messages });
+    }
+
+    /**
+     * Render an image in the message history
+     * @param {Object} imageData - Image data with media_type and data or file_path
+     */
+    function renderImage(imageData) {
+        if (!historyEl) return;
+
+        var lastMessage = historyEl.querySelector('.message.assistant:last-child .message-content');
+        if (!lastMessage) return;
+
+        var mediaType = imageData.media_type || 'image/png';
+        var src;
+
+        if (imageData.data) {
+            // Base64 encoded data
+            src = 'data:' + mediaType + ';base64,' + imageData.data;
+        } else if (imageData.file_path) {
+            // File path (would need to be served)
+            src = imageData.file_path;
+        } else {
+            return;
+        }
+
+        var imageId = 'img-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);
+
+        var imageContainer = document.createElement('div');
+        imageContainer.className = 'message-image-container';
+        imageContainer.innerHTML = createImageHTML(imageId, src);
+
+        lastMessage.appendChild(imageContainer);
+    }
+
+    /**
+     * Show loading indicator while fetching session data
+     */
+    function showLoading() {
+        if (!historyEl) return;
+
+        clear();
+
+        var loading = document.createElement('div');
+        loading.className = 'loading-message';
+        loading.innerHTML = '<div class="loading-spinner"></div><span>Loading conversation...</span>';
+        historyEl.appendChild(loading);
     }
 
     /**
@@ -457,7 +602,9 @@ var Messages = (function() {
         showError: showError,
         showWelcome: showWelcome,
         showInterrupted: showInterrupted,
+        showLoading: showLoading,
         clear: clear,
+        rebuildFromSession: rebuildFromSession,
         rebuildFromMessages: rebuildFromMessages,
         scrollToBottom: scrollToBottom,
         scrollTo: scrollTo,
