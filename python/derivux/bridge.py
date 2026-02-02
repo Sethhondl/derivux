@@ -8,68 +8,29 @@ Restructured to use the new architecture:
 - Agent registry for agent management
 - Permission system for tool access control
 - Session processor for Claude SDK interaction
+- SessionState as single source of truth for session state (unified API)
 """
 
 from typing import Any, Dict, List, Optional
-from dataclasses import dataclass, field
+from pathlib import Path
 import threading
 import asyncio
 import atexit
 import time
 import os
-from pathlib import Path
-
-
-@dataclass
-class TabState:
-    """Stores complete UI state for a single chat tab.
-
-    This dataclass is the Python source of truth for tab state. JavaScript
-    fetches this state on initialization and pushes updates back.
-
-    Attributes:
-        tab_id: Unique identifier for this tab
-        label: Display name shown in the tab header
-        messages: Full message history
-        is_streaming: Whether a response is currently streaming
-        current_stream_message: Accumulated text during streaming
-        status: Tab status indicator
-        unread_count: Number of unread messages
-        scroll_position: Saved scroll position
-        created_at: Timestamp when tab was created
-        last_active_at: Timestamp of last user activity
-    """
-    tab_id: str
-    label: str = "Chat 1"
-    messages: List[Dict[str, Any]] = field(default_factory=list)
-    is_streaming: bool = False
-    current_stream_message: str = ""
-    status: str = "ready"
-    unread_count: int = 0
-    scroll_position: int = 0
-    created_at: float = field(default_factory=time.time)
-    last_active_at: float = field(default_factory=time.time)
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary for serialization."""
-        return {
-            "tabId": self.tab_id,
-            "label": self.label,
-            "messages": self.messages,
-            "isStreaming": self.is_streaming,
-            "currentStreamMessage": self.current_stream_message,
-            "status": self.status,
-            "unreadCount": self.unread_count,
-            "scrollPosition": self.scroll_position,
-            "createdAt": self.created_at,
-            "lastActiveAt": self.last_active_at,
-        }
-
+import uuid
 
 # Import new architecture components
 from .agent import Agent, AgentConfig, RoutingResult, create_default_agents
 from .permission import Permission, PermissionState, GlobalSettings
-from .session import SessionProcessor
+from .session import (
+    SessionProcessor,
+    SessionState,
+    SessionError,
+    Message,
+    Role,
+    TabStatus,
+)
 
 
 from .config import ConfigLoader, load_config
@@ -131,6 +92,7 @@ class MatlabBridge:
         self._current_agent_name: str = ""
         self._current_routing_type: str = ""
         self._current_routing_reason: str = ""
+        self._current_trace_id: str = ""  # For cross-layer logging correlation
 
         # Async state
         self._async_response: Optional[Dict[str, Any]] = None
@@ -151,10 +113,12 @@ class MatlabBridge:
         self._shutdown_lock = threading.Lock()
         self._atexit_registered = False
 
-        # Tab state storage
-        self._tab_states: Dict[str, TabState] = {}
-        self._active_tab_id: Optional[str] = None
-        self._next_tab_number: int = 1
+        # Session state - single source of truth for session/tab state
+        # Uses the unified SessionState API with to_js() for JS-compatible exports
+        self._session_state = SessionState()
+
+        # Try to load persisted state
+        self._session_state.load_persisted()
 
         # Initialize SDK mode
         self._processor = SessionProcessor(model=self._current_model)
@@ -347,9 +311,23 @@ class MatlabBridge:
         prompt: str,
         context: str = "",
         allowed_tools: Optional[List[str]] = None,
-        resume_session: bool = True
+        resume_session: bool = True,
+        trace_id: str = "",
+        tab_id: str = ""
     ) -> None:
-        """Start an async message to Claude."""
+        """Start an async message to Claude.
+
+        Args:
+            prompt: User message
+            context: Additional context string
+            allowed_tools: Optional list of allowed tool names
+            resume_session: Whether to resume existing session
+            trace_id: Optional trace ID for cross-layer logging correlation
+            tab_id: Tab ID that initiated this message (for session routing)
+        """
+        # Store trace ID for logging correlation
+        self._current_trace_id = str(trace_id) if trace_id else ""
+
         with self._shutdown_lock:
             if self._shutdown_requested:
                 with self._async_lock:
@@ -371,7 +349,7 @@ class MatlabBridge:
         self._logger.info("MatlabBridge", "async_message_started", {
             "prompt_length": len(prompt),
             "context_length": len(context),
-        })
+        }, trace_id=self._current_trace_id)
 
         with self._async_lock:
             self._async_response = None
@@ -389,16 +367,18 @@ class MatlabBridge:
         self._current_routing_type = routing.routing_type
         self._current_routing_reason = routing.reason
 
-        self._logger.info("MatlabBridge", "agent_routing", {
+        self._logger.info("MatlabBridge", "routing_decision", {
             "agent_name": routing.agent_name,
             "routing_type": routing.routing_type,
             "reason": routing.reason
-        })
+        }, trace_id=self._current_trace_id)
 
         # Pass primitives (strings) to the async thread, not objects
+        # Include tab_id for proper session routing
+        target_tab_id = str(tab_id) if tab_id else ""
         self._async_thread = threading.Thread(
             target=self._run_sdk_async,
-            args=(prompt, context, routing.agent_name, routing.cleaned_message, routing.reason),
+            args=(prompt, context, routing.agent_name, routing.cleaned_message, routing.reason, target_tab_id),
             daemon=True
         )
         self._async_thread.start()
@@ -409,12 +389,21 @@ class MatlabBridge:
         context: str,
         agent_name: str,
         cleaned_message: str,
-        routing_reason: str
+        routing_reason: str,
+        tab_id: str = ""
     ) -> None:
         """Run SDK query in background thread.
 
         Note: This method receives primitives (strings), not objects.
         This prevents serialization issues across thread boundaries.
+
+        Args:
+            prompt: Original user prompt
+            context: Additional context string
+            agent_name: Name of agent to use
+            cleaned_message: Message with routing prefixes removed
+            routing_reason: Reason for the routing decision
+            tab_id: Tab ID that initiated this message (for session routing)
         """
         message = cleaned_message if cleaned_message else prompt
         full_prompt = f"{context}\n\n{message}" if context else message
@@ -434,16 +423,25 @@ class MatlabBridge:
                     )
 
                     if needs_restart:
-                        # Get conversation history from active tab for context preservation
+                        # Get conversation history from initiating tab for context preservation
+                        # Use passed tab_id (from initiating message) or fall back to active tab
+                        target_tab_id = tab_id if tab_id else self._session_state.active_tab_id
                         conversation_messages = []
-                        if self._active_tab_id and self._active_tab_id in self._tab_states:
-                            conversation_messages = self._tab_states[self._active_tab_id].messages.copy()
-                            self._logger.info("MatlabBridge", "preserving_context", {
-                                "tab_id": self._active_tab_id,
-                                "message_count": len(conversation_messages),
-                                "from_agent": current_agent_name or "none",
-                                "to_agent": agent_name,
-                            })
+                        if target_tab_id:
+                            try:
+                                session = self._session_state.get_session(target_tab_id)
+                                # Convert Message objects to JS-compatible dicts for processor
+                                conversation_messages = [msg.to_js() for msg in session.messages]
+                                self._logger.info("MatlabBridge", "preserving_context", {
+                                    "tab_id": target_tab_id,
+                                    "initiating_tab_id": tab_id or "none",
+                                    "active_tab_id": self._session_state.active_tab_id or "none",
+                                    "message_count": len(conversation_messages),
+                                    "from_agent": current_agent_name or "none",
+                                    "to_agent": agent_name,
+                                })
+                            except SessionError:
+                                pass  # Tab not found, continue without context
 
                         # Stop if actually running (processor handles if already stopped)
                         if processor_running and self._processor:
@@ -457,9 +455,15 @@ class MatlabBridge:
                     default_name = Agent.default_name()
                     if default_name and self._processor:
                         # Also preserve context for initial agent start if we have messages
+                        # Use passed tab_id (from initiating message) or fall back to active tab
+                        target_tab_id = tab_id if tab_id else self._session_state.active_tab_id
                         conversation_messages = []
-                        if self._active_tab_id and self._active_tab_id in self._tab_states:
-                            conversation_messages = self._tab_states[self._active_tab_id].messages.copy()
+                        if target_tab_id:
+                            try:
+                                session = self._session_state.get_session(target_tab_id)
+                                conversation_messages = [msg.to_js() for msg in session.messages]
+                            except SessionError:
+                                pass
 
                         await self._processor.start(default_name, conversation_messages)
                         self._processor_running = True
@@ -589,6 +593,13 @@ class MatlabBridge:
         for img in direct_images:
             content.append(img)
 
+        # Log chunk emit at TRACE level (very verbose)
+        if content:
+            self._logger.trace("MatlabBridge", "chunk_emit", {
+                "count": len(content),
+                "types": [c.get("type", "unknown") for c in content],
+            }, trace_id=self._current_trace_id)
+
         return content
 
     def is_async_complete(self) -> bool:
@@ -678,6 +689,16 @@ class MatlabBridge:
                     'routing_reason': ''
                 }
                 self._async_complete = True
+
+        # Clean up session store
+        if hasattr(self, '_session_store'):
+            try:
+                self._session_state.cleanup()
+                self._logger.info("MatlabBridge", "session_store_cleaned", {})
+            except Exception as e:
+                self._logger.warn("MatlabBridge", "session_store_cleanup_error", {
+                    "error": str(e)
+                })
 
         clean_shutdown = self._shutdown_event_loop(timeout)
 
@@ -1069,55 +1090,68 @@ class MatlabBridge:
         return Permission.is_bypass_mode()
 
     # =========================================================================
-    # Tab State API (Unchanged from original)
+    # Tab State API (Delegating to SessionState)
     # =========================================================================
 
     def get_all_tab_state(self) -> Dict[str, Any]:
-        """Get complete state for all tabs."""
-        tabs_list = [state.to_dict() for state in self._tab_states.values()]
-        return {
-            "tabs": tabs_list,
-            "activeTabId": self._active_tab_id or "",
-            "nextTabNumber": self._next_tab_number,
-        }
+        """Get complete state for all tabs.
+
+        Returns:
+            Dict with tabs array, activeTabId, and nextTabNumber.
+            Guaranteed to be JavaScript-compatible (arrays not objects).
+        """
+        return self._session_state.to_js()
 
     def get_tab_state(self, tab_id: str) -> Optional[Dict[str, Any]]:
-        """Get state for a single tab."""
-        state = self._tab_states.get(tab_id)
-        return state.to_dict() if state else None
+        """Get state for a single tab.
+
+        Args:
+            tab_id: Tab ID
+
+        Returns:
+            Tab state dict or None if not found.
+            Guaranteed to be JavaScript-compatible.
+        """
+        try:
+            return self._session_state.to_js(tab_id)
+        except SessionError:
+            return None
 
     def create_tab(self, tab_id: str = "", label: str = "") -> Dict[str, Any]:
-        """Create a new tab."""
-        if not tab_id:
-            import uuid
-            tab_id = f"tab_{int(time.time())}_{uuid.uuid4().hex[:5]}"
+        """Create a new tab.
 
-        if not label:
-            label = f"Chat {self._next_tab_number}"
-            self._next_tab_number += 1
+        Args:
+            tab_id: Optional tab ID (uses JS-provided ID for sync)
+            label: Optional label (generated if not provided)
 
-        if tab_id in self._tab_states:
-            return self._tab_states[tab_id].to_dict()
+        Returns:
+            Tab state dict for the new tab (JavaScript-compatible)
+        """
+        # If tab_id provided and exists, return existing
+        if tab_id:
+            try:
+                return self._session_state.to_js(tab_id)
+            except SessionError:
+                pass
 
-        tab_state = TabState(tab_id=tab_id, label=label)
-        self._tab_states[tab_id] = tab_state
-
-        if self._active_tab_id is None:
-            self._active_tab_id = tab_id
-
-        return tab_state.to_dict()
+        # Create new tab - returns JavaScript-compatible dict directly
+        return self._session_state.create_tab(tab_id=tab_id, label=label)
 
     def close_tab(self, tab_id: str) -> bool:
-        """Close and remove a tab."""
-        if not tab_id or tab_id not in self._tab_states:
+        """Close and remove a tab.
+
+        Args:
+            tab_id: Tab ID to close
+
+        Returns:
+            True if successful
+        """
+        if not tab_id:
             return False
-
-        if self._active_tab_id == tab_id:
-            remaining = [tid for tid in self._tab_states.keys() if tid != tab_id]
-            self._active_tab_id = remaining[0] if remaining else None
-
-        del self._tab_states[tab_id]
-        return True
+        try:
+            return self._session_state.close_tab(tab_id)
+        except SessionError:
+            return False
 
     def switch_tab(
         self,
@@ -1125,23 +1159,28 @@ class MatlabBridge:
         to_tab_id: str,
         scroll_position: int = 0
     ) -> Optional[Dict[str, Any]]:
-        """Switch from one tab to another."""
-        if from_tab_id and from_tab_id in self._tab_states:
-            old_state = self._tab_states[from_tab_id]
-            old_state.scroll_position = scroll_position
-            old_state.last_active_at = time.time()
+        """Switch from one tab to another.
 
-        if to_tab_id not in self._tab_states:
-            self.create_tab(to_tab_id)
+        Args:
+            from_tab_id: Tab ID switching from (for saving scroll position)
+            to_tab_id: Tab ID switching to
+            scroll_position: Current scroll position to save
 
-        self._active_tab_id = to_tab_id
-        new_state = self._tab_states[to_tab_id]
-        new_state.last_active_at = time.time()
-        new_state.unread_count = 0
-        if new_state.status == 'unread':
-            new_state.status = 'ready'
-
-        return new_state.to_dict()
+        Returns:
+            Session render data for the new tab (JavaScript-compatible)
+        """
+        try:
+            # switch_tab returns JavaScript-compatible dict directly
+            return self._session_state.switch_tab(to_tab_id, scroll_position)
+        except SessionError:
+            # Tab doesn't exist in Python - create it with the requested ID
+            # This handles the case where JS created a tab but Python didn't know
+            # (e.g., during initialization race conditions)
+            self._logger.info("MatlabBridge", "switch_tab_creating_missing", {
+                "to_tab_id": to_tab_id,
+                "from_tab_id": from_tab_id,
+            })
+            return self._session_state.create_tab(tab_id=to_tab_id)
 
     def add_message(
         self,
@@ -1150,27 +1189,24 @@ class MatlabBridge:
         content: str,
         images: Optional[List[Dict[str, Any]]] = None
     ) -> bool:
-        """Add a message to a tab's history."""
-        if not tab_id or tab_id not in self._tab_states:
+        """Add a message to a tab's history.
+
+        Args:
+            tab_id: Tab ID
+            role: Message role ('user' or 'assistant')
+            content: Message content
+            images: Optional list of image data
+
+        Returns:
+            True if successful
+        """
+        if not tab_id:
             return False
-
-        state = self._tab_states[tab_id]
-        message = {
-            "role": role,
-            "content": content,
-            "timestamp": time.time(),
-        }
-        if images:
-            message["images"] = images
-
-        state.messages.append(message)
-
-        if tab_id != self._active_tab_id:
-            state.unread_count += 1
-            if state.status not in ('working', 'attention'):
-                state.status = 'unread'
-
-        return True
+        try:
+            self._session_state.add_message(tab_id, role, content, images)
+            return True
+        except SessionError:
+            return False
 
     def update_streaming_state(
         self,
@@ -1178,55 +1214,258 @@ class MatlabBridge:
         is_streaming: bool,
         current_text: str = ""
     ) -> bool:
-        """Update streaming state for a tab."""
-        if not tab_id or tab_id not in self._tab_states:
+        """Update streaming state for a tab.
+
+        Args:
+            tab_id: Tab ID
+            is_streaming: Whether currently streaming
+            current_text: Current accumulated text
+
+        Returns:
+            True if successful
+        """
+        if not tab_id:
             return False
-
-        state = self._tab_states[tab_id]
-        state.is_streaming = is_streaming
-        state.current_stream_message = current_text
-
-        if is_streaming:
-            state.status = 'working'
-        elif state.status == 'working':
-            state.status = 'ready'
-
-        return True
+        try:
+            self._session_state.update_streaming_state(tab_id, is_streaming, current_text)
+            return True
+        except SessionError:
+            return False
 
     def save_scroll_position(self, tab_id: str, scroll_position: int) -> bool:
-        """Save scroll position for a tab."""
-        if not tab_id or tab_id not in self._tab_states:
-            return False
+        """Save scroll position for a tab.
 
-        self._tab_states[tab_id].scroll_position = scroll_position
-        return True
+        Args:
+            tab_id: Tab ID
+            scroll_position: Scroll position to save
+
+        Returns:
+            True if successful
+        """
+        if not tab_id:
+            return False
+        try:
+            # Use switch_tab with same tab_id to update scroll position
+            self._session_state.switch_tab(tab_id, scroll_position)
+            return True
+        except SessionError:
+            return False
 
     def clear_tab(self, tab_id: str) -> bool:
-        """Clear messages for a tab."""
-        if not tab_id or tab_id not in self._tab_states:
+        """Clear messages for a tab.
+
+        Args:
+            tab_id: Tab ID
+
+        Returns:
+            True if successful
+        """
+        if not tab_id:
+            return False
+        try:
+            self._session_state.clear_messages(tab_id)
+            return True
+        except SessionError:
             return False
 
-        state = self._tab_states[tab_id]
-        state.messages = []
-        state.is_streaming = False
-        state.current_stream_message = ""
-        state.status = 'ready'
-        state.unread_count = 0
-        state.scroll_position = 0
-
-        return True
-
     def update_tab_status(self, tab_id: str, status: str) -> bool:
-        """Update status indicator for a tab."""
+        """Update status indicator for a tab.
+
+        Args:
+            tab_id: Tab ID
+            status: New status ('ready', 'working', 'attention', 'unread')
+
+        Returns:
+            True if successful
+        """
         valid_statuses = ('ready', 'working', 'attention', 'unread')
         if status not in valid_statuses:
             return False
 
-        if not tab_id or tab_id not in self._tab_states:
+        if not tab_id:
             return False
 
-        self._tab_states[tab_id].status = status
-        return True
+        try:
+            self._session_state.update_tab_status(tab_id, TabStatus(status))
+            return True
+        except (SessionError, ValueError):
+            return False
+
+    # =========================================================================
+    # Question Group / Options API
+    # =========================================================================
+
+    def add_question_group(
+        self,
+        tab_id: str,
+        question_id: str,
+        question: str,
+        header: str,
+        options: List[Dict[str, Any]]
+    ) -> bool:
+        """Add a question group to the current or last assistant message.
+
+        This is called when Claude responds with inline options/buttons.
+        The options are stored in Python (source of truth) and persist
+        across tab switches.
+
+        If currently streaming, the question group is queued and will be
+        attached when the stream finalizes. Otherwise, it's added to the
+        last assistant message.
+
+        Args:
+            tab_id: Tab ID
+            question_id: Unique ID for this question
+            question: The question text
+            header: Short label (e.g., "Auth method")
+            options: List of options with {id, label, description}
+
+        Returns:
+            True if successful
+        """
+        if not tab_id:
+            return False
+
+        # Convert Python options to list of dicts if needed
+        options_list = []
+        for opt in options:
+            if hasattr(opt, 'items'):  # dict-like
+                options_list.append(dict(opt))
+            else:
+                options_list.append(opt)
+
+        try:
+            return self._session_state.add_question_group(
+                tab_id=tab_id,
+                question_id=question_id,
+                question=question,
+                header=header,
+                options=options_list
+            )
+        except SessionError:
+            self._logger.warn("MatlabBridge", "add_question_group_error", {
+                "tab_id": tab_id
+            })
+            return False
+
+    def handle_option_selected(
+        self,
+        tab_id: str,
+        question_id: str,
+        option_id: str,
+        custom_text: str = ""
+    ) -> Dict[str, Any]:
+        """Handle user selection of an option/button.
+
+        This is called from JavaScript when a user clicks an option button.
+        It updates the stored selection in Python and checks if all questions
+        are answered. If all answered, it returns a signal to auto-prompt
+        the agent.
+
+        Args:
+            tab_id: Tab ID
+            question_id: ID of the question that was answered
+            option_id: ID of the selected option (or "custom" for custom input)
+            custom_text: Custom text if "custom" was selected
+
+        Returns:
+            Dict with:
+                - success: bool
+                - all_answered: bool (True if all questions in message answered)
+                - auto_prompt: str (text to send to agent if all answered)
+                - message_id: str (ID of the message containing the question)
+        """
+        if not tab_id or not question_id or not option_id:
+            return {
+                "success": False,
+                "all_answered": False,
+                "auto_prompt": "",
+                "message_id": ""
+            }
+
+        try:
+            # Use the new SessionState API which returns camelCase keys
+            result = self._session_state.select_option(
+                tab_id=tab_id,
+                question_id=question_id,
+                option_id=option_id,
+                custom_text=custom_text
+            )
+            # Convert camelCase to snake_case for MATLAB compatibility
+            return {
+                "success": result.get("success", False),
+                "all_answered": result.get("allAnswered", False),
+                "auto_prompt": result.get("autoPrompt", ""),
+                "message_id": result.get("messageId", "")
+            }
+        except SessionError:
+            self._logger.warn("MatlabBridge", "option_selected_error", {
+                "tab_id": tab_id
+            })
+            return {
+                "success": False,
+                "all_answered": False,
+                "auto_prompt": "",
+                "message_id": ""
+            }
+
+    def get_unanswered_questions(self, tab_id: str) -> List[Dict[str, Any]]:
+        """Get all unanswered question groups from the last assistant message.
+
+        Args:
+            tab_id: Tab ID
+
+        Returns:
+            List of unanswered question group data
+        """
+        if not tab_id:
+            return []
+
+        try:
+            session = self._session_state.get_session(tab_id)
+        except SessionError:
+            return []
+
+        # Find the last assistant message
+        for msg in reversed(session.messages):
+            if msg.role == Role.ASSISTANT:
+                unanswered = []
+                for block in msg.content:
+                    if block.type.value == "question_group":
+                        if not block.data.get("selectedId"):
+                            unanswered.append(block.data)
+                return unanswered
+
+        return []
+
+    # =========================================================================
+    # Session Recovery API
+    # =========================================================================
+
+    def recover_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Recover a session by its session ID.
+
+        Args:
+            session_id: The unique session identifier
+
+        Returns:
+            Session data dict or None if not found
+        """
+        return self._session_state.recover_session(session_id)
+
+    def get_all_session_ids(self) -> List[Dict[str, str]]:
+        """Get all session IDs and their associated tab IDs.
+
+        Returns:
+            List of dicts with sessionId and tabId keys
+        """
+        result = []
+        for tab in self._session_state.get_all_tabs():
+            result.append({
+                "sessionId": tab.session_id,
+                "tabId": tab.tab_id
+            })
+        return result
 
     # =========================================================================
     # Authentication API (Unchanged from original)
@@ -1499,23 +1738,26 @@ class MatlabBridge:
         """
         self._init_checkpoint_system()
 
-        if tab_id not in self._tab_states:
+        try:
+            session = self._session_state.get_session(tab_id)
+            tab = self._session_state.get_tab(tab_id)
+        except SessionError:
             return {"error": "Tab not found", "checkpoint_id": ""}
-
-        state = self._tab_states[tab_id]
 
         # Create checkpoint
         import copy
-        import uuid
+
+        # Get messages as JS-compatible dicts for checkpoint storage
+        messages_copy = [msg.to_js() for msg in session.messages]
 
         checkpoint = {
             "id": f"ckpt_{uuid.uuid4().hex[:8]}",
             "timestamp": time.time(),
-            "label": label or f"Checkpoint at message {len(state.messages)}",
-            "message_count": len(state.messages),
-            "messages": copy.deepcopy(state.messages),
+            "label": label or f"Checkpoint at message {len(session.messages)}",
+            "message_count": len(session.messages),
+            "messages": messages_copy,
             "agent_name": self.get_current_agent_name(),
-            "scroll_position": state.scroll_position,
+            "scroll_position": tab.scroll_position,
         }
 
         # Initialize tab checkpoint list if needed
@@ -1581,14 +1823,16 @@ class MatlabBridge:
         if not checkpoint:
             return {"success": False, "error": "Checkpoint not found"}
 
-        if tab_id not in self._tab_states:
+        try:
+            session = self._session_state.get_session(tab_id)
+            tab = self._session_state.get_tab(tab_id)
+        except SessionError:
             return {"success": False, "error": "Tab not found"}
 
-        # Restore state
-        import copy
-        state = self._tab_states[tab_id]
-        state.messages = copy.deepcopy(checkpoint["messages"])
-        state.scroll_position = checkpoint.get("scroll_position", 0)
+        # Restore state by clearing and re-adding messages
+        from .session import message_from_legacy
+        session.messages = [message_from_legacy(msg) for msg in checkpoint["messages"]]
+        tab.scroll_position = checkpoint.get("scroll_position", 0)
 
         # Update checkpoint index
         self._checkpoint_index[tab_id] = checkpoint_idx
@@ -1596,12 +1840,12 @@ class MatlabBridge:
         self._logger.info("MatlabBridge", "checkpoint_restored", {
             "tab_id": tab_id,
             "checkpoint_id": checkpoint_id,
-            "message_count": len(state.messages),
+            "message_count": len(session.messages),
         })
 
         return {
             "success": True,
-            "message_count": len(state.messages),
+            "message_count": len(session.messages),
             "checkpoint_label": checkpoint["label"],
         }
 
