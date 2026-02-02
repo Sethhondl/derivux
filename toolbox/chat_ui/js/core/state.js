@@ -14,6 +14,8 @@ var State = (function() {
     'use strict';
 
     // Default state structure
+    // NOTE: Session state (tabs, messages) is owned by Python - not stored here.
+    // JavaScript only stores UI-specific state needed for rendering.
     var defaultState = {
         chat: {
             messages: [],
@@ -23,10 +25,10 @@ var State = (function() {
             initiatingTabId: null
         },
         session: {
-            tabs: {},           // Map of tabId -> TabState
+            // REMOVED: tabs - Python is the single source of truth for tab state
+            // Local state only tracks what's needed for UI highlighting
             activeTabId: null,
-            messageQueue: [],   // Queue of {tabId, messageId} for tracking
-            nextTabNumber: 1
+            nextTabNumber: 1   // Kept for UI display purposes only
         },
         agent: {
             current: 'build',   // 'build' or 'plan'
@@ -192,7 +194,11 @@ var State = (function() {
     // Utility functions for common operations
 
     /**
-     * Add a message to the current chat
+     * Add a message to the current chat (UI display only)
+     *
+     * NOTE: Messages are persisted in Python (source of truth).
+     * This function only updates the local UI state for display.
+     *
      * @param {string} role - 'user' or 'assistant'
      * @param {string} content - Message content
      * @param {Object} [options] - Additional options (images, inlineOptions, etc.)
@@ -215,27 +221,29 @@ var State = (function() {
         messages.push(message);
         set('chat.messages', messages);
 
+        // REMOVED: No longer storing messages in session.tabs
+        // Python is the single source of truth for tab/session state
+
         EventBus.emit('message:added', message);
 
         return message;
     }
 
     /**
-     * Get a tab by ID
-     * @param {string} tabId - Tab ID
-     * @returns {Object|null} Tab state
+     * Get a tab by ID - REMOVED
+     * Tab state is now managed by Python (single source of truth).
+     * Use SessionManager.getTab() which reads from _tabsCache.
      */
     function getTab(tabId) {
-        return get('session.tabs.' + tabId, null);
+        return null;
     }
 
     /**
-     * Set tab state
-     * @param {string} tabId - Tab ID
-     * @param {Object} tabState - Tab state object
+     * Set tab state - REMOVED (no-op)
+     * Tab state is managed by Python (single source of truth).
      */
     function setTab(tabId, tabState) {
-        set('session.tabs.' + tabId, tabState);
+        // No-op: Tab state is in Python
     }
 
     // Public API

@@ -1,107 +1,64 @@
 /**
  * SessionManager - Multi-tab session state management
  *
- * Manages tab state, session switching, and state persistence.
- * Uses a message queue instead of single initiatingTabId to fix
- * the concurrent corruption bug.
+ * SIMPLIFIED ARCHITECTURE (Post-Refactor):
+ * - Python is the SINGLE source of truth for ALL session/tab state
+ * - JavaScript does NOT store tab state - it receives it from Python and renders
+ * - This manager is event-driven: sends events to Python, receives state, renders UI
+ *
+ * Data flow:
+ * 1. User action (click tab, create tab, etc.) -> Bridge.send() to MATLAB/Python
+ * 2. Python processes action, updates state, returns JS-compatible data
+ * 3. MATLAB sends event to JS (sessionLoaded, fullStateResponse, etc.)
+ * 4. JS renders the received data (no local storage needed)
+ *
+ * localStorage is only used for session recovery hints (session ID -> tab ID mapping)
  */
 var SessionManager = (function() {
     'use strict';
-
-    // Message queue for tracking which tab initiated requests
-    var pendingMessages = [];
 
     // Flag for state recovery
     var waitingForState = false;
     var initTimeoutId = null;
 
-    // Save interval ID
-    var saveIntervalId = null;
+    // Local cache of tabs for UI rendering (populated from Python on each update)
+    // This is NOT the source of truth - it's just a render cache
+    var _tabsCache = {};
 
     /**
      * Initialize the session manager
      */
     function init() {
-        // Try instant recovery from localStorage
-        var localState = Storage.loadTabState();
-        var restoredFromLocal = false;
-
-        if (localState && localState.tabs && localState.tabs.length > 0) {
-            console.log('SessionManager: Instant recovery from localStorage');
-            restoreFromLocalState(localState);
-            restoredFromLocal = true;
-        }
-
-        // Set up periodic saving
-        saveIntervalId = setInterval(function() {
-            if (State.get('session.activeTabId') && !document.hidden) {
-                saveState();
-            }
-        }, 2000);
-
-        // Save on visibility change
-        document.addEventListener('visibilitychange', function() {
-            if (document.hidden && State.get('session.activeTabId')) {
-                saveCurrentTabState();
-                saveState();
-            }
-        });
-
-        // Request full state from Python
+        // Request full state from Python (source of truth)
         waitingForState = true;
         Bridge.send('requestFullState', {});
 
-        // Fallback timeout
-        var timeoutMs = restoredFromLocal ? 1000 : 2000;
+        // Fallback timeout if Python doesn't respond
         initTimeoutId = setTimeout(function() {
             if (waitingForState) {
                 waitingForState = false;
-                var tabs = State.get('session.tabs', {});
+                var tabs = _tabsCache;
                 if (Object.keys(tabs).length === 0) {
                     console.log('SessionManager: Python timeout, creating initial tab');
                     createTab(true);
                 }
             }
-        }, timeoutMs);
+        }, 2000);
 
         // Subscribe to events
         EventBus.on('session:state', handleFullStateResponse);
+        EventBus.on('session:loaded', handleSessionLoaded);
+        EventBus.on('session:error', handleSessionError);  // New error handler
         EventBus.on('tab:status', handleTabStatusUpdate);
         EventBus.on('tab:create', function() { createTab(false); });
         EventBus.on('tab:close', function(data) { closeTab(data.tabId); });
         EventBus.on('tab:switch', function(data) { switchTab(data.tabId); });
 
+        // Session recovery events
+        EventBus.on('session:recovered', handleSessionRecovered);
+        EventBus.on('session:recovery:failed', handleSessionRecoveryFailed);
+
         console.log('SessionManager: Initialized');
-    }
-
-    /**
-     * Restore state from localStorage
-     * @param {Object} localState - State from localStorage
-     */
-    function restoreFromLocalState(localState) {
-        var tabsMap = {};
-        for (var i = 0; i < localState.tabs.length; i++) {
-            var tab = localState.tabs[i];
-            tabsMap[tab.id] = tab;
-        }
-
-        State.set('session.tabs', tabsMap);
-        State.set('session.activeTabId', localState.activeTabId);
-        State.set('session.nextTabNumber', localState.nextTabNumber);
-
-        // Render tabs
-        renderAllTabs();
-
-        // Restore active tab content
-        var activeTab = tabsMap[localState.activeTabId];
-        if (activeTab) {
-            Messages.rebuildFromMessages(activeTab.messages || []);
-            if (activeTab.isStreaming) {
-                Messages.recoverStreamingState(activeTab);
-            }
-        } else {
-            Messages.showWelcome();
-        }
     }
 
     /**
@@ -121,62 +78,179 @@ var SessionManager = (function() {
 
         console.log('SessionManager: Received state from Python, tabs:', pythonTabs.length);
 
-        // Convert to localStorage format for comparison
-        var pythonState = { tabs: pythonTabs };
-        var localState = Storage.loadTabState();
+        // Store session IDs in localStorage for recovery hints
+        updateSessionMap(pythonTabs);
 
-        // Check if local is stale
-        if (Storage.isLocalStorageStale(localState, pythonState)) {
-            console.log('SessionManager: Using Python state (more messages)');
-            applyPythonState(pythonTabs, pythonActiveTabId, nextTabNumber);
-        } else if (pythonTabs.length === 0 && Object.keys(State.get('session.tabs', {})).length === 0) {
-            // No state anywhere - create initial tab
+        if (pythonTabs.length === 0) {
+            // No state - create initial tab
             createTab(true);
-        } else {
-            console.log('SessionManager: Keeping localStorage state');
+            return;
         }
+
+        // Apply Python state
+        applyPythonState(pythonTabs, pythonActiveTabId, nextTabNumber);
     }
 
     /**
      * Apply state from Python
-     * @param {Array} tabs - Tab array
+     * @param {Array} tabs - Tab array from Python (guaranteed to be an array)
      * @param {string} activeTabId - Active tab ID
      * @param {number} nextTabNumber - Next tab number
      */
     function applyPythonState(tabs, activeTabId, nextTabNumber) {
-        var tabsMap = {};
+        // Update local render cache (NOT stored in State.session.tabs anymore)
+        _tabsCache = {};
         for (var i = 0; i < tabs.length; i++) {
             var tab = tabs[i];
-            tabsMap[tab.id] = tab;
+            var tabId = tab.id || tab.tabId;
+            _tabsCache[tabId] = {
+                id: tabId,
+                sessionId: tab.sessionId,
+                label: tab.label,
+                status: tab.status || 'ready',
+                scrollPosition: tab.scrollPosition || 0,
+                isStreaming: tab.isStreaming || false,
+                unreadCount: tab.unreadCount || 0
+            };
         }
 
-        State.set('session.tabs', tabsMap);
+        // Update State with minimal data needed for UI
         State.set('session.nextTabNumber', nextTabNumber);
 
         // Determine active tab
         var finalActiveTabId = activeTabId;
-        if (!finalActiveTabId || !tabsMap[finalActiveTabId]) {
-            var tabIds = Object.keys(tabsMap);
+        if (!finalActiveTabId || !_tabsCache[finalActiveTabId]) {
+            var tabIds = Object.keys(_tabsCache);
             finalActiveTabId = tabIds.length > 0 ? tabIds[0] : null;
         }
 
         if (finalActiveTabId) {
             State.set('session.activeTabId', finalActiveTabId);
-            var activeTab = tabsMap[finalActiveTabId];
 
-            // Render UI
+            // Render tabs from cache
             renderAllTabs();
-            Messages.rebuildFromMessages(activeTab.messages || []);
 
-            if (activeTab.isStreaming) {
-                Messages.recoverStreamingState(activeTab);
+            // Find the active tab in the original data (has messages)
+            var activeTabData = null;
+            for (var j = 0; j < tabs.length; j++) {
+                if ((tabs[j].id || tabs[j].tabId) === finalActiveTabId) {
+                    activeTabData = tabs[j];
+                    break;
+                }
             }
 
-            if (activeTab.scrollPosition) {
-                Messages.scrollTo(activeTab.scrollPosition);
+            // Render messages from the active tab
+            if (activeTabData && activeTabData.messages && activeTabData.messages.length > 0) {
+                Messages.rebuildFromSession(activeTabData);
+            } else {
+                Messages.showWelcome();
+            }
+
+            // Recover streaming state if needed
+            if (activeTabData && activeTabData.isStreaming) {
+                Messages.recoverStreamingState(activeTabData);
             }
         } else {
             createTab(true);
+        }
+    }
+
+    /**
+     * Handle session loaded event from MATLAB
+     * This is called when switching tabs - Python returns full session data
+     * including question groups (options) which are stored in Python.
+     * @param {Object} data - Session data with messages and questionGroups
+     */
+    function handleSessionLoaded(data) {
+        if (!data || !data.tabId) {
+            console.error('SessionManager: Invalid session loaded data');
+            return;
+        }
+
+        // === SESSION LOADED DEBUG ===
+        console.log('=== SESSION LOADED DEBUG ===');
+        console.log('Tab ID:', data.tabId);
+        console.log('Session ID:', data.sessionId || 'N/A');
+        console.log('Message count:', data.messages ? data.messages.length : 0);
+        console.log('Is streaming:', data.isStreaming || false);
+
+        if (data.messages && data.messages.length > 0) {
+            data.messages.forEach(function(msg, idx) {
+                var hasQG = !!(msg.questionGroups && (Array.isArray(msg.questionGroups) ? msg.questionGroups.length > 0 : Object.keys(msg.questionGroups).length > 0));
+                console.log('Message ' + idx + ':', {
+                    id: msg.id,
+                    role: msg.role,
+                    contentLength: msg.content ? msg.content.length : 0,
+                    hasQuestionGroups: hasQG,
+                    questionGroups: msg.questionGroups || []
+                });
+            });
+        } else {
+            console.log('No messages in session data');
+        }
+
+        console.log('Full session data keys:', Object.keys(data));
+        console.log('=== END SESSION LOADED DEBUG ===');
+        // === END DEBUG ===
+
+        console.log('SessionManager: Session loaded for tab:', data.tabId,
+            'messages:', data.messages ? data.messages.length : 0);
+
+        // Update local tab metadata
+        var tabs = _tabsCache;
+        if (tabs[data.tabId]) {
+            tabs[data.tabId].status = data.status || 'ready';
+            tabs[data.tabId].isStreaming = data.isStreaming || false;
+            tabs[data.tabId].scrollPosition = data.scrollPosition || 0;
+            // Tabs now stored in _tabsCache (not in State)
+        }
+
+        // Rebuild messages from Python data
+        // Python now stores question groups (options), so no merge needed
+        Messages.rebuildFromSession(data);
+
+        // Recover streaming if needed
+        if (data.isStreaming && data.currentStreamMessage) {
+            var streamState = {
+                isStreaming: true,
+                currentStreamMessage: data.currentStreamMessage
+            };
+            Messages.recoverStreamingState(streamState);
+        }
+    }
+
+    /**
+     * Handle session error from MATLAB/Python
+     *
+     * This is called when Python raises a SessionError or MATLAB catches an exception
+     * during session operations. Instead of silently failing, errors are now visible
+     * to the user.
+     *
+     * @param {Object} data - Error data with 'error' and optionally 'tabId'
+     */
+    function handleSessionError(data) {
+        var errorMessage = data && data.error ? data.error : 'Unknown session error';
+        var tabId = data && data.tabId ? data.tabId : '';
+
+        console.error('SessionManager: Session error:', errorMessage, 'tab:', tabId);
+
+        // Show error to user via Messages component
+        if (typeof Messages !== 'undefined' && typeof Messages.showError === 'function') {
+            Messages.showError('Session error: ' + errorMessage);
+        }
+
+        // Update status bar
+        EventBus.emit('status:update', {
+            state: 'error',
+            text: 'Error: ' + errorMessage.substring(0, 50)
+        });
+
+        // Log for debugging
+        if (typeof Logger !== 'undefined') {
+            Logger.error('SessionManager', 'session_error', {
+                error: errorMessage,
+                tabId: tabId
+            });
         }
     }
 
@@ -192,19 +266,17 @@ var SessionManager = (function() {
         var tab = {
             id: tabId,
             label: 'Chat ' + nextNum,
-            messages: [],
-            isStreaming: false,
-            currentStreamMessage: '',
-            streamImages: [],
             sessionId: null,
             status: 'ready',
-            scrollPosition: 0
+            isStreaming: false,
+            scrollPosition: 0,
+            unreadCount: 0
         };
 
         // Update state
-        var tabs = State.get('session.tabs', {});
+        var tabs = _tabsCache;
         tabs[tabId] = tab;
-        State.set('session.tabs', tabs);
+        // Tabs now stored in _tabsCache (not in State)
         State.set('session.nextTabNumber', nextNum + 1);
         State.set('session.activeTabId', tabId);
 
@@ -215,12 +287,12 @@ var SessionManager = (function() {
         // Render tabs
         renderAllTabs();
 
-        // Notify MATLAB
-        if (!isInitial) {
-            Bridge.send('createSession', { tabId: tabId, label: tab.label });
-        }
+        // Notify MATLAB (will create session in Python)
+        // ALWAYS notify, even for initial tab - Python is the source of truth
+        Bridge.send('createSession', { tabId: tabId, label: tab.label });
 
-        saveState();
+        // Save session map to localStorage
+        saveSessionMap();
 
         return tabId;
     }
@@ -230,7 +302,7 @@ var SessionManager = (function() {
      * @param {string} tabId - Tab ID to close
      */
     function closeTab(tabId) {
-        var tabs = State.get('session.tabs', {});
+        var tabs = _tabsCache;
         var tabIds = Object.keys(tabs);
 
         // Don't close the last tab
@@ -243,7 +315,7 @@ var SessionManager = (function() {
 
         // Remove tab
         delete tabs[tabId];
-        State.set('session.tabs', tabs);
+        // Tabs now stored in _tabsCache (not in State)
 
         // If closing active tab, switch to another
         if (wasActive) {
@@ -258,7 +330,7 @@ var SessionManager = (function() {
         // Notify MATLAB
         Bridge.send('closeSession', { tabId: tabId });
 
-        saveState();
+        saveSessionMap();
     }
 
     /**
@@ -266,103 +338,49 @@ var SessionManager = (function() {
      * @param {string} tabId - Tab ID to switch to
      */
     function switchTab(tabId) {
-        var tabs = State.get('session.tabs', {});
+        var tabs = _tabsCache;
         var tab = tabs[tabId];
         if (!tab) return;
 
         var currentTabId = State.get('session.activeTabId');
         if (currentTabId === tabId) return;
 
-        // Save current tab state
-        if (currentTabId && tabs[currentTabId]) {
-            saveCurrentTabState();
+        // Log tab switch
+        if (typeof Logger !== 'undefined') {
+            Logger.info('Session', 'tab_switch_request', {
+                fromTab: currentTabId,
+                toTab: tabId
+            });
         }
 
-        // Switch to new tab
+        // Get current scroll position to save
+        var scrollPos = Messages.getScrollPosition();
+
+        // Update active tab immediately for UI responsiveness
         State.set('session.activeTabId', tabId);
 
-        // Restore tab content
-        Messages.clear();
-        Messages.rebuildFromMessages(tab.messages || []);
-
-        if (tab.isStreaming) {
-            Messages.recoverStreamingState(tab);
-        }
-
-        if (tab.scrollPosition) {
-            requestAnimationFrame(function() {
-                Messages.scrollTo(tab.scrollPosition);
-            });
-        } else if (tab.messages.length === 0) {
-            Messages.showWelcome();
-        }
-
-        // Clear unread
+        // Clear unread on the tab we're switching to
         tab.unreadCount = 0;
+        if (tab.status === 'unread') {
+            tab.status = 'ready';
+        }
         tabs[tabId] = tab;
-        State.set('session.tabs', tabs);
+        // Tabs now stored in _tabsCache (not in State)
 
-        // Update UI
+        // Render tabs
         renderAllTabs();
 
-        // Notify MATLAB
-        Bridge.send('switchSession', { tabId: tabId });
+        // Clear current messages (will be replaced by sessionLoaded event)
+        Messages.clear();
 
-        saveState();
-    }
+        // Show loading indicator
+        Messages.showLoading();
 
-    /**
-     * Save current tab state
-     */
-    function saveCurrentTabState() {
-        var tabId = State.get('session.activeTabId');
-        if (!tabId) return;
-
-        var tabs = State.get('session.tabs', {});
-        var tab = tabs[tabId];
-        if (!tab) return;
-
-        // Save scroll position
-        tab.scrollPosition = Messages.getScrollPosition();
-
-        // Save streaming state
-        if (State.get('chat.isStreaming')) {
-            tab.isStreaming = true;
-            tab.currentStreamMessage = State.get('chat.streamContent', '');
-            tab.streamImages = State.get('chat.streamImages', []);
-        }
-
-        tabs[tabId] = tab;
-        State.set('session.tabs', tabs);
-    }
-
-    /**
-     * Track a pending message
-     * @param {string} tabId - Tab ID
-     * @param {string} messageId - Message ID
-     */
-    function trackMessage(tabId, messageId) {
-        pendingMessages.push({ tabId: tabId, messageId: messageId });
-    }
-
-    /**
-     * Get the initiating tab for current request
-     * @returns {string|null} Tab ID
-     */
-    function getInitiatingTab() {
-        if (pendingMessages.length > 0) {
-            return pendingMessages[0].tabId;
-        }
-        return State.get('session.activeTabId');
-    }
-
-    /**
-     * Complete a pending message
-     * @param {string} messageId - Message ID
-     */
-    function completeMessage(messageId) {
-        pendingMessages = pendingMessages.filter(function(m) {
-            return m.messageId !== messageId;
+        // Request session data from Python via MATLAB
+        // MATLAB will respond with 'sessionLoaded' event containing full session
+        Bridge.send('switchSession', {
+            tabId: tabId,
+            scrollPos: scrollPos
         });
     }
 
@@ -381,13 +399,13 @@ var SessionManager = (function() {
      * @param {string} status - New status
      */
     function updateTabStatus(tabId, status) {
-        var tabs = State.get('session.tabs', {});
+        var tabs = _tabsCache;
         var tab = tabs[tabId];
         if (!tab) return;
 
         tab.status = status;
         tabs[tabId] = tab;
-        State.set('session.tabs', tabs);
+        // Tabs now stored in _tabsCache (not in State)
 
         Tabs.updateTabStatus(tabId, status);
     }
@@ -398,16 +416,16 @@ var SessionManager = (function() {
      * @param {string} label - New label
      */
     function updateTabLabel(tabId, label) {
-        var tabs = State.get('session.tabs', {});
+        var tabs = _tabsCache;
         var tab = tabs[tabId];
         if (!tab) return;
 
         tab.label = label;
         tabs[tabId] = tab;
-        State.set('session.tabs', tabs);
+        // Tabs now stored in _tabsCache (not in State)
 
         Tabs.updateTabLabel(tabId, label);
-        saveState();
+        saveSessionMap();
     }
 
     /**
@@ -424,7 +442,7 @@ var SessionManager = (function() {
      * @returns {Object|null}
      */
     function getTab(tabId) {
-        var tabs = State.get('session.tabs', {});
+        var tabs = _tabsCache;
         return tabs[tabId] || null;
     }
 
@@ -433,42 +451,147 @@ var SessionManager = (function() {
      */
     function renderAllTabs() {
         EventBus.emit('session:tabs:changed', {
-            tabs: State.get('session.tabs', {}),
+            tabs: _tabsCache,
             activeTabId: State.get('session.activeTabId')
         });
     }
 
     /**
-     * Save state to localStorage
+     * Request recovery of a session by its session ID
+     * @param {string} sessionId - The session ID to recover
      */
-    function saveState() {
-        var tabs = State.get('session.tabs', {});
-        var activeTabId = State.get('session.activeTabId');
-        var nextTabNumber = State.get('session.nextTabNumber', 1);
-
-        Storage.saveTabState(tabs, activeTabId, nextTabNumber);
+    function recoverSession(sessionId) {
+        if (!sessionId) {
+            console.warn('SessionManager: Cannot recover session - no session ID provided');
+            return;
+        }
+        console.log('SessionManager: Requesting recovery for session:', sessionId);
+        Bridge.send('recoverSession', { sessionId: sessionId });
     }
 
     /**
-     * Add message to active tab state
-     * @param {Object} message - Message object
+     * Handle successful session recovery from Python
+     * @param {Object} data - Recovered session data
      */
-    function addMessageToActiveTab(message) {
-        var tabId = State.get('session.activeTabId');
-        if (!tabId) return;
+    function handleSessionRecovered(data) {
+        if (!data || !data.tabId) {
+            console.warn('SessionManager: Recovered session missing tabId');
+            return;
+        }
 
-        var tabs = State.get('session.tabs', {});
+        console.log('SessionManager: Session recovered:', data.sessionId, '-> tab:', data.tabId);
+
+        // Add tab metadata (no messages stored locally)
+        var tab = {
+            id: data.tabId,
+            sessionId: data.sessionId,
+            label: data.label || 'Recovered Chat',
+            status: data.status || 'ready',
+            isStreaming: data.isStreaming || false,
+            scrollPosition: data.scrollPosition || 0,
+            unreadCount: 0
+        };
+
+        // Add to state
+        var tabs = _tabsCache;
+        tabs[tab.id] = tab;
+        // Tabs now stored in _tabsCache (not in State)
+
+        // Render tabs and switch to recovered tab
+        renderAllTabs();
+
+        // Rebuild messages from recovered data
+        Messages.rebuildFromSession(data);
+
+        // Update session map
+        saveSessionMap();
+
+        console.log('SessionManager: Session recovery complete');
+    }
+
+    /**
+     * Handle session recovery failure
+     * @param {Object} data - Failure data with sessionId and error
+     */
+    function handleSessionRecoveryFailed(data) {
+        var sessionId = data ? data.sessionId : 'unknown';
+        var error = data ? data.error : 'Unknown error';
+        console.error('SessionManager: Session recovery failed for', sessionId, '-', error);
+
+        // Remove from session map if it exists
+        try {
+            var sessionMap = JSON.parse(localStorage.getItem('derivux_session_map') || '{}');
+            if (sessionId && sessionMap[sessionId]) {
+                delete sessionMap[sessionId];
+                localStorage.setItem('derivux_session_map', JSON.stringify(sessionMap));
+            }
+        } catch (e) {
+            // Ignore localStorage errors
+        }
+    }
+
+    /**
+     * Update session map in localStorage (recovery hints only)
+     * @param {Array} tabs - Tab array from Python
+     */
+    function updateSessionMap(tabs) {
+        var sessionMap = {};
+        for (var i = 0; i < tabs.length; i++) {
+            var tab = tabs[i];
+            if (tab.sessionId) {
+                sessionMap[tab.sessionId] = tab.id || tab.tabId;
+            }
+        }
+        try {
+            localStorage.setItem('derivux_session_map', JSON.stringify(sessionMap));
+        } catch (e) {
+            // Ignore localStorage errors
+        }
+    }
+
+    /**
+     * Save session map to localStorage
+     */
+    function saveSessionMap() {
+        var tabs = _tabsCache;
+        var sessionMap = {};
+        for (var tabId in tabs) {
+            if (tabs.hasOwnProperty(tabId)) {
+                var tab = tabs[tabId];
+                if (tab.sessionId) {
+                    sessionMap[tab.sessionId] = tabId;
+                }
+            }
+        }
+        try {
+            localStorage.setItem('derivux_session_map', JSON.stringify(sessionMap));
+            localStorage.setItem('derivux_active_tab', State.get('session.activeTabId') || '');
+        } catch (e) {
+            // Ignore localStorage errors
+        }
+    }
+
+    /**
+     * Get the session ID for a given tab ID
+     * @param {string} tabId - The tab ID
+     * @returns {string|null} The session ID or null
+     */
+    function getSessionIdForTab(tabId) {
+        var tabs = _tabsCache;
         var tab = tabs[tabId];
-        if (!tab) return;
+        return tab ? (tab.sessionId || null) : null;
+    }
 
-        // Deduplicate
-        var messages = Storage.deduplicateMessages(tab.messages || []);
-        messages.push(message);
-        tab.messages = messages;
-        tabs[tabId] = tab;
-        State.set('session.tabs', tabs);
-
-        saveState();
+    /**
+     * Get all known session IDs from localStorage
+     * @returns {Object} Map of sessionId -> tabId
+     */
+    function getSessionMap() {
+        try {
+            return JSON.parse(localStorage.getItem('derivux_session_map') || '{}');
+        } catch (e) {
+            return {};
+        }
     }
 
     // Public API
@@ -481,12 +604,9 @@ var SessionManager = (function() {
         getTab: getTab,
         updateTabStatus: updateTabStatus,
         updateTabLabel: updateTabLabel,
-        trackMessage: trackMessage,
-        getInitiatingTab: getInitiatingTab,
-        completeMessage: completeMessage,
-        saveCurrentTabState: saveCurrentTabState,
-        addMessageToActiveTab: addMessageToActiveTab,
-        saveState: saveState
+        recoverSession: recoverSession,
+        getSessionIdForTab: getSessionIdForTab,
+        getSessionMap: getSessionMap
     };
 })();
 
