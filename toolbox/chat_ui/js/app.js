@@ -57,8 +57,20 @@ var App = (function() {
             initialized = true;
             console.log('App: Initialization complete');
 
+            // Log app initialization complete
+            if (typeof Logger !== 'undefined') {
+                Logger.info('App', 'app_init_complete', {
+                    version: getVersion()
+                });
+            }
+
         } catch (err) {
             console.error('App: Initialization error:', err);
+            if (typeof Logger !== 'undefined') {
+                Logger.error('App', 'app_init_error', {
+                    error: err.message
+                });
+            }
             throw err;
         }
     }

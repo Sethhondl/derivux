@@ -46,6 +46,13 @@ var Input = (function() {
         if (!message) return;
         if (State.get('chat.isStreaming')) return;
 
+        // Log message submit
+        if (typeof Logger !== 'undefined') {
+            Logger.info('Input', 'message_submit', {
+                messageLength: message.length
+            });
+        }
+
         // Clear input
         clear();
 
@@ -65,13 +72,14 @@ var Input = (function() {
         State.set('status.state', 'loading');
         State.set('status.text', 'Thinking...');
 
-        // Send to MATLAB
-        Bridge.sendMessage(message, activeTabId);
+        // Send to MATLAB (returns trace ID for logging correlation)
+        var traceId = Bridge.sendMessage(message, activeTabId);
 
         // Emit event for tracking
         EventBus.emit('message:sent', {
             content: message,
-            tabId: activeTabId
+            tabId: activeTabId,
+            traceId: traceId
         });
     }
 

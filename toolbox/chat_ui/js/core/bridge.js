@@ -40,7 +40,12 @@ var Bridge = (function() {
 
         // Tab/session events
         'fullStateResponse': 'session:state',
+        'sessionLoaded': 'session:loaded',
+        'sessionError': 'session:error',  // Error handling from MATLAB/Python
         'tabStatusUpdate': 'tab:status',
+        'sessionRecovered': 'session:recovered',
+        'sessionRecoveryFailed': 'session:recovery:failed',
+        'messageAdded': 'session:message:added',
 
         // Agent events
         'agentUpdate': 'agent:update',
@@ -74,6 +79,7 @@ var Bridge = (function() {
         'createSession',
         'closeSession',
         'switchSession',
+        'recoverSession',
         'interruptRequest',
         'requestFullState',
         'saveScrollPosition',
@@ -119,6 +125,16 @@ var Bridge = (function() {
     function registerMatlabEvent(matlabEvent, busEvent) {
         component.addEventListener(matlabEvent, function(event) {
             var data = event && event.Data ? event.Data : {};
+
+            // Log inbound events from MATLAB
+            if (typeof Logger !== 'undefined') {
+                Logger.trace('Bridge', 'bridge_receive', {
+                    matlabEvent: matlabEvent,
+                    busEvent: busEvent,
+                    hasData: Object.keys(data).length > 0
+                });
+            }
+
             EventBus.emit(busEvent, data);
         });
     }
@@ -127,8 +143,9 @@ var Bridge = (function() {
      * Send an event to MATLAB
      * @param {string} event - Event name
      * @param {Object} [data] - Event data (timestamp added automatically)
+     * @param {Object} [options] - Options (traceId for logging correlation)
      */
-    function send(event, data) {
+    function send(event, data, options) {
         if (!component) {
             console.warn('Bridge: Cannot send "' + event + '" - not initialized');
             return;
@@ -137,10 +154,30 @@ var Bridge = (function() {
         data = data || {};
         data.timestamp = Date.now();
 
+        // Add trace ID if provided (for cross-layer correlation)
+        options = options || {};
+        if (options.traceId) {
+            data.traceId = options.traceId;
+        }
+
+        // Log the bridge send event
+        if (typeof Logger !== 'undefined') {
+            Logger.trace('Bridge', 'bridge_send', {
+                event: event,
+                hasTraceId: !!data.traceId
+            });
+        }
+
         try {
             component.sendEventToMATLAB(event, data);
         } catch (err) {
             console.error('Bridge: Error sending "' + event + '":', err);
+            if (typeof Logger !== 'undefined') {
+                Logger.error('Bridge', 'bridge_send_error', {
+                    event: event,
+                    error: err.message
+                });
+            }
         }
     }
 
@@ -187,24 +224,52 @@ var Bridge = (function() {
      * Send user message
      * @param {string} content - Message content
      * @param {string} tabId - Tab ID
+     * @returns {string} Trace ID for this message
      */
     function sendMessage(content, tabId) {
+        // Generate trace ID for cross-layer correlation
+        var traceId = '';
+        if (typeof Logger !== 'undefined') {
+            traceId = Logger.generateTraceId('msg');
+            Logger.setTraceId(traceId);
+            Logger.info('Bridge', 'message_send', {
+                tabId: tabId,
+                contentLength: content.length
+            });
+        }
+
         send('userMessage', {
             content: content,
             tabId: tabId
-        });
+        }, { traceId: traceId });
+
+        return traceId;
     }
 
     /**
      * Request code execution
      * @param {string} blockId - Code block ID
      * @param {string} code - Code to execute
+     * @returns {string} Trace ID for this code execution
      */
     function runCode(blockId, code) {
+        // Generate trace ID for cross-layer correlation
+        var traceId = '';
+        if (typeof Logger !== 'undefined') {
+            traceId = Logger.generateTraceId('code');
+            Logger.setTraceId(traceId);
+            Logger.info('Bridge', 'code_run_request', {
+                blockId: blockId,
+                codeLength: code.length
+            });
+        }
+
         send('runCode', {
             blockId: blockId,
             code: code
-        });
+        }, { traceId: traceId });
+
+        return traceId;
     }
 
     /**
@@ -239,9 +304,20 @@ var Bridge = (function() {
 
     /**
      * Request interrupt
+     * @returns {string} Trace ID for this interrupt
      */
     function interrupt() {
-        send('interruptRequest', {});
+        // Generate trace ID for cross-layer correlation
+        var traceId = '';
+        if (typeof Logger !== 'undefined') {
+            traceId = Logger.generateTraceId('int');
+            Logger.setTraceId(traceId);
+            Logger.info('Bridge', 'interrupt_request', {});
+        }
+
+        send('interruptRequest', {}, { traceId: traceId });
+
+        return traceId;
     }
 
     /**
