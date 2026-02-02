@@ -23,13 +23,12 @@ classdef ChatUIController < handle
         PollingTimer        % Timer for polling async responses
         Logger              % Logging instance
 
-        % State
-        Messages = {}       % Cell array of message structs
+        % State (Note: Messages are stored in Python, not MATLAB)
         IsStreaming = false % Whether currently streaming
-        CurrentStreamText = '' % Accumulated text during streaming
+        CurrentStreamText = '' % Accumulated text during streaming (for JS display)
         CurrentTraceId = '' % Trace ID for correlating streaming events
         StreamChunkCount = 0 % Count of stream chunks for current message
-        InitiatingTabId = '' % Tab that initiated current async request (for session isolation)
+        InitiatingTabId = '' % Tab that initiated current async request (for session routing)
 
         % Polling timeout
         PollingStartTime        % Time when polling started (for max ceiling)
@@ -155,16 +154,25 @@ classdef ChatUIController < handle
             tabIdForPersist = obj.InitiatingTabId;  % Capture before clearing
 
             if ~isempty(obj.CurrentStreamText)
-                % Store in history without sending to UI (JS finalizeStreamingMessage handles UI)
-                msg = struct('role', 'assistant', 'content', obj.CurrentStreamText, 'timestamp', now);
-                obj.Messages{end+1} = msg;
-
-                % Persist assistant message to Python state (source of truth)
+                % Finalize streaming in Python - this creates the assistant message
+                % with any pending question groups attached
+                % Note: We use update_streaming_state(false) instead of add_message()
+                % because finalize_stream() handles both message creation AND
+                % attaching pending question groups in one atomic operation
                 if ~isempty(obj.PythonBridge) && ~isempty(tabIdForPersist)
                     try
-                        obj.PythonBridge.add_message(tabIdForPersist, 'assistant', obj.CurrentStreamText, py.list({}));
-                        % Also update streaming state to false
-                        obj.PythonBridge.update_streaming_state(tabIdForPersist, false, '');
+                        % Pass the final streaming text - finalize_stream() will
+                        % create the message with this content + pending question groups
+                        obj.PythonBridge.update_streaming_state(tabIdForPersist, false, obj.CurrentStreamText);
+
+                        % Notify JavaScript that assistant message was persisted
+                        % This fixes the tab switch sync bug where JS state was stale
+                        messageData = struct(...
+                            'tabId', tabIdForPersist, ...
+                            'role', 'assistant', ...
+                            'content', obj.CurrentStreamText, ...
+                            'timestamp', posixtime(datetime('now')) * 1000);
+                        obj.sendToJS('messageAdded', messageData);
                     catch ME
                         obj.Logger.warn('ChatUIController', 'persist_assistant_message_error', struct(...
                             'error', ME.message));
@@ -299,6 +307,9 @@ classdef ChatUIController < handle
                     case 'switchSession'
                         obj.handleSwitchSession(eventData);
 
+                    case 'recoverSession'
+                        obj.handleRecoverSession(eventData);
+
                     case 'interruptRequest'
                         obj.handleInterruptRequest(eventData);
 
@@ -332,9 +343,17 @@ classdef ChatUIController < handle
                     case 'optionSelected'
                         obj.handleOptionSelected(eventData);
 
+                    % Add question group (from JS fallback path)
+                    case 'addQuestionGroup'
+                        obj.handleAddQuestionGroup(eventData);
+
                     % Doom loop action selection
                     case 'doomLoopAction'
                         obj.handleDoomLoopAction(eventData);
+
+                    % JavaScript logs (unified logging)
+                    case 'jsLogs'
+                        obj.handleJSLogs(eventData);
 
                     otherwise
                         warning('ChatUIController:UnknownEvent', ...
@@ -368,8 +387,13 @@ classdef ChatUIController < handle
                 obj.InitiatingTabId = '';
             end
 
-            % Generate trace ID for this message flow
-            obj.CurrentTraceId = sprintf('msg_%s', datestr(now, 'HHMMSS_FFF'));
+            % Use JavaScript trace ID if provided, otherwise generate one
+            % This enables cross-layer correlation in unified logging
+            if isfield(data, 'traceId') && ~isempty(data.traceId)
+                obj.CurrentTraceId = char(data.traceId);
+            else
+                obj.CurrentTraceId = sprintf('msg_%s', datestr(now, 'HHMMSS_FFF'));
+            end
 
             % Log message received with initiating tab for session tracing
             obj.Logger.info('ChatUIController', 'message_received', struct(...
@@ -425,8 +449,9 @@ classdef ChatUIController < handle
 
             obj.startStreaming();
 
-            % Start async message via Python
-            obj.PythonBridge.start_async_message(message, contextStr);
+            % Start async message via Python (include trace ID and initiating tab ID for correlation)
+            obj.PythonBridge.start_async_message(message, contextStr, ...
+                py.None, true, obj.CurrentTraceId, obj.InitiatingTabId);
 
             % Start polling for responses
             obj.startPolling();
@@ -504,6 +529,13 @@ classdef ChatUIController < handle
                 content = obj.PythonBridge.poll_async_content();
                 contentList = cell(content);
 
+                % Log polling iteration at TRACE level (very verbose)
+                if ~isempty(contentList)
+                    obj.Logger.trace('ChatUIController', 'polling_iteration', struct(...
+                        'content_count', length(contentList)), ...
+                        'TraceId', obj.CurrentTraceId);
+                end
+
                 for i = 1:length(contentList)
                     item = contentList{i};
                     if isa(item, 'py.dict')
@@ -539,6 +571,34 @@ classdef ChatUIController < handle
 
                 % Check if complete
                 if obj.PythonBridge.is_async_complete()
+                    % Poll one more time to ensure we get any final content (like options)
+                    % that was added just before the complete flag was set
+                    finalContent = obj.PythonBridge.poll_async_content();
+                    finalContentList = cell(finalContent);
+
+                    for j = 1:length(finalContentList)
+                        finalItem = finalContentList{j};
+                        if isa(finalItem, 'py.dict')
+                            finalItem = obj.pyDictToStruct(finalItem);
+                        end
+
+                        if isfield(finalItem, 'type')
+                            finalItemType = char(finalItem.type);
+                            switch finalItemType
+                                case 'text'
+                                    finalText = char(finalItem.text);
+                                    if ~isempty(finalText)
+                                        obj.sendStreamChunk(finalText);
+                                    end
+                                case 'image'
+                                    obj.sendImage(finalItem.source);
+                                case 'options'
+                                    % Inline options - send to JavaScript to render buttons
+                                    obj.sendInlineOptions(finalItem);
+                            end
+                        end
+                    end
+
                     % Stop polling
                     stop(obj.PollingTimer);
                     delete(obj.PollingTimer);
@@ -603,18 +663,38 @@ classdef ChatUIController < handle
         function sendInlineOptions(obj, item)
             %SENDINLINEOPTIONS Send inline options to JavaScript for rendering
             %
+            %   Options are stored in Python (source of truth) BEFORE being
+            %   sent to JavaScript. This ensures they persist across tab switches.
+            %
             %   item: struct with 'options' array and optional 'style' field
             %
             %   Each option in the array has: id, label, description
 
             optionsData = struct();
 
+            % Generate unique question ID
+            questionId = sprintf('q_%d', round(posixtime(datetime('now')) * 1000));
+            optionsData.questionId = questionId;
+
+            % Extract question and header if provided
+            if isfield(item, 'question')
+                optionsData.question = char(item.question);
+            else
+                optionsData.question = '';
+            end
+
+            if isfield(item, 'header')
+                optionsData.header = char(item.header);
+            else
+                optionsData.header = 'Options';
+            end
+
             % Convert Python list to MATLAB cell array
+            matlabOptions = {};
             if isfield(item, 'options')
                 pyOptions = item.options;
                 if isa(pyOptions, 'py.list')
                     optionsList = cell(pyOptions);
-                    matlabOptions = {};
                     for i = 1:length(optionsList)
                         opt = optionsList{i};
                         if isa(opt, 'py.dict')
@@ -625,13 +705,9 @@ classdef ChatUIController < handle
                             'label', char(opt.label), ...
                             'description', char(opt.description));
                     end
-                    optionsData.options = matlabOptions;
-                else
-                    optionsData.options = {};
                 end
-            else
-                optionsData.options = {};
             end
+            optionsData.options = matlabOptions;
 
             % Copy style if present
             if isfield(item, 'style')
@@ -640,8 +716,42 @@ classdef ChatUIController < handle
                 optionsData.style = 'buttons';
             end
 
+            % Include tabId
+            optionsData.tabId = obj.InitiatingTabId;
+
+            % Store options in Python (source of truth) BEFORE sending to JS
+            % This ensures options persist across tab switches
+            try
+                pyOptions = py.list();
+                for i = 1:length(matlabOptions)
+                    opt = matlabOptions{i};
+                    pyOpt = py.dict(pyargs(...
+                        'id', opt.id, ...
+                        'label', opt.label, ...
+                        'description', opt.description));
+                    pyOptions.append(pyOpt);
+                end
+
+                obj.PythonBridge.add_question_group(...
+                    obj.InitiatingTabId, ...
+                    questionId, ...
+                    optionsData.question, ...
+                    optionsData.header, ...
+                    pyOptions);
+
+                obj.Logger.info('ChatUIController', 'options_stored_in_python', struct(...
+                    'questionId', questionId, ...
+                    'option_count', length(matlabOptions), ...
+                    'tabId', obj.InitiatingTabId));
+            catch ME
+                obj.Logger.warn('ChatUIController', 'options_store_failed', struct(...
+                    'error', ME.message, ...
+                    'tabId', obj.InitiatingTabId));
+            end
+
             obj.Logger.info('ChatUIController', 'sending_inline_options', struct(...
-                'option_count', length(optionsData.options)));
+                'option_count', length(optionsData.options), ...
+                'tabId', obj.InitiatingTabId));
 
             obj.sendToJS('showInlineOptions', optionsData);
         end
@@ -688,7 +798,8 @@ classdef ChatUIController < handle
                 'options', {doomOptions}, ...
                 'style', 'buttons', ...
                 'isDoomLoop', true, ...
-                'toolName', toolName);
+                'toolName', toolName, ...
+                'tabId', obj.InitiatingTabId);
 
             obj.sendToJS('showDoomLoopOptions', optionsData);
         end
@@ -696,40 +807,155 @@ classdef ChatUIController < handle
         function handleOptionSelected(obj, eventData)
             %HANDLEOPTIONSELECTED Handle inline option selection from JavaScript
             %
-            %   When user clicks an inline option button, this sends the
-            %   selection as a user message to continue the conversation.
+            %   When user clicks an inline option button:
+            %   1. Store the selection in Python (source of truth)
+            %   2. Check if all questions in the message are answered
+            %   3. If all answered, auto-prompt the agent (NOT as user message)
+            %
+            %   The button click does NOT send a visible user message to chat.
 
             try
-                if ~isfield(eventData, 'optionLabel')
-                    return;
-                end
-
-                optionLabel = char(eventData.optionLabel);
+                questionId = '';
                 optionId = '';
+                optionLabel = '';
+                customText = '';
                 tabId = '';
 
+                if isfield(eventData, 'questionId')
+                    questionId = char(eventData.questionId);
+                end
                 if isfield(eventData, 'optionId')
                     optionId = char(eventData.optionId);
+                end
+                if isfield(eventData, 'optionLabel')
+                    optionLabel = char(eventData.optionLabel);
+                end
+                if isfield(eventData, 'customText')
+                    customText = char(eventData.customText);
                 end
                 if isfield(eventData, 'tabId')
                     tabId = char(eventData.tabId);
                 end
 
+                % Use InitiatingTabId if tabId not provided
+                if isempty(tabId)
+                    tabId = obj.InitiatingTabId;
+                end
+
                 obj.Logger.info('ChatUIController', 'option_selected', struct(...
+                    'question_id', questionId, ...
                     'option_id', optionId, ...
                     'option_label', optionLabel, ...
                     'tab_id', tabId));
 
-                % Send the option label as a user message to continue conversation
-                % Create a synthetic user message event
-                syntheticData = struct(...
-                    'content', optionLabel, ...
-                    'tabId', tabId);
+                % Store selection in Python and check if all questions answered
+                result = obj.PythonBridge.handle_option_selected(...
+                    tabId, questionId, optionId, customText);
 
-                obj.onUserMessage(syntheticData);
+                % Convert Python result to MATLAB struct
+                pyResult = struct(result);
+                success = logical(pyResult.success);
+                allAnswered = logical(pyResult.all_answered);
+                autoPrompt = char(pyResult.auto_prompt);
+
+                obj.Logger.info('ChatUIController', 'option_selection_result', struct(...
+                    'success', success, ...
+                    'all_answered', allAnswered, ...
+                    'auto_prompt_length', strlength(autoPrompt)));
+
+                % If all questions answered, auto-prompt the agent
+                % This does NOT create a visible user message in the chat
+                if success && allAnswered && ~isempty(autoPrompt)
+                    obj.Logger.info('ChatUIController', 'auto_prompting_agent', struct(...
+                        'prompt', autoPrompt, ...
+                        'tab_id', tabId));
+
+                    % Start async message to agent (no user message in chat)
+                    obj.InitiatingTabId = tabId;
+                    obj.IsStreaming = true;
+
+                    % Send stream start to JS
+                    obj.sendToJS('streamStart', struct('tabId', tabId));
+
+                    % Start the async message with auto-prompt
+                    obj.PythonBridge.start_async_message(autoPrompt, '', ...
+                        py.None, true, '', tabId);
+
+                    % Start polling timer
+                    if ~isempty(obj.StreamingTimer) && isvalid(obj.StreamingTimer)
+                        stop(obj.StreamingTimer);
+                        delete(obj.StreamingTimer);
+                    end
+                    obj.StreamingTimer = timer(...
+                        'ExecutionMode', 'fixedRate', ...
+                        'Period', 0.1, ...
+                        'TimerFcn', @(~,~) obj.pollForContent());
+                    start(obj.StreamingTimer);
+                end
 
             catch ME
                 obj.Logger.warn('ChatUIController', 'option_selected_error', struct(...
+                    'error', ME.message));
+            end
+        end
+
+        function handleAddQuestionGroup(obj, eventData)
+            %HANDLEADDQUESTIONGROUP Handle add question group from JavaScript
+            %
+            %   This is a fallback path for when JS receives options and needs
+            %   to store them in Python. The primary path stores options in
+            %   sendInlineOptions before sending to JS.
+
+            try
+                tabId = '';
+                questionId = '';
+                question = '';
+                header = '';
+
+                if isfield(eventData, 'tabId')
+                    tabId = char(eventData.tabId);
+                end
+                if isfield(eventData, 'questionId')
+                    questionId = char(eventData.questionId);
+                end
+                if isfield(eventData, 'question')
+                    question = char(eventData.question);
+                end
+                if isfield(eventData, 'header')
+                    header = char(eventData.header);
+                end
+
+                % Use InitiatingTabId if tabId not provided
+                if isempty(tabId)
+                    tabId = obj.InitiatingTabId;
+                end
+
+                % Convert options array
+                pyOptions = py.list();
+                if isfield(eventData, 'options')
+                    options = eventData.options;
+                    if iscell(options)
+                        for i = 1:length(options)
+                            opt = options{i};
+                            pyOpt = py.dict(pyargs(...
+                                'id', char(opt.id), ...
+                                'label', char(opt.label), ...
+                                'description', char(opt.description)));
+                            pyOptions.append(pyOpt);
+                        end
+                    end
+                end
+
+                % Store in Python
+                obj.PythonBridge.add_question_group(tabId, questionId, question, header, pyOptions);
+
+                obj.Logger.info('ChatUIController', 'question_group_added_from_js', struct(...
+                    'tabId', tabId, ...
+                    'questionId', questionId, ...
+                    'optionCount', int32(py.len(pyOptions))));
+
+            catch ME
+                obj.Logger.warn('ChatUIController', 'add_question_group_error', struct(...
                     'error', ME.message));
             end
         end
@@ -786,6 +1012,31 @@ classdef ChatUIController < handle
             catch ME
                 obj.Logger.warn('ChatUIController', 'doom_loop_action_error', struct(...
                     'error', ME.message));
+            end
+        end
+
+        function handleJSLogs(obj, data)
+            %HANDLEJSLOGS Write JavaScript log entries to unified log file
+            %
+            %   JavaScript logs are batched and sent here for writing to the
+            %   same log file as MATLAB/Python entries (unified logging).
+            %   Logs are pre-formatted as plain text strings.
+
+            if ~isfield(data, 'logs') || isempty(data.logs)
+                return;
+            end
+
+            logs = data.logs;
+            if iscell(logs)
+                for i = 1:numel(logs)
+                    entry = logs{i};
+                    % Handle both plain text strings and legacy struct format
+                    if ischar(entry) || isstring(entry)
+                        obj.Logger.writeRawEntry(entry);
+                    elseif isstruct(entry)
+                        obj.Logger.writeRawEntry(entry);
+                    end
+                end
             end
         end
 
@@ -920,8 +1171,7 @@ classdef ChatUIController < handle
                 tabId = char(eventData.tabId);
             end
 
-            % Clear local message history
-            obj.Messages = {};
+            % Clear local streaming state (messages are stored in Python)
             obj.CurrentStreamText = '';
             obj.IsStreaming = false;
 
@@ -1080,6 +1330,21 @@ classdef ChatUIController < handle
                     catch ME
                         warning('ChatUIController:LoggerUpdateError', ...
                             'Error updating logger settings: %s', ME.message);
+                    end
+
+                    % Update Python bridge logging settings (unified logging)
+                    if ~isempty(obj.PythonBridge)
+                        try
+                            loggingConfig = py.dict(pyargs( ...
+                                'enabled', settings.loggingEnabled, ...
+                                'level', settings.logLevel, ...
+                                'log_sensitive_data', settings.logSensitiveData, ...
+                                'session_id', char(logger.getSessionId())));
+                            obj.PythonBridge.configure_logging(loggingConfig);
+                        catch ME
+                            warning('ChatUIController:PythonLoggingError', ...
+                                'Error updating Python logging: %s', ME.message);
+                        end
                     end
                 end
 
@@ -1559,8 +1824,8 @@ classdef ChatUIController < handle
         function handleSwitchSession(obj, eventData)
             %HANDLESWITCHSESSION Handle switch session event from JavaScript
             %
-            %   Called when user switches between tabs in the UI.
-            %   Switches tab in Python (source of truth for tab state).
+            %   SIMPLIFIED: Python's to_js() now guarantees JavaScript-compatible output.
+            %   This handler is just a pass-through - switch in Python and send to JS.
 
             try
                 if ~isfield(eventData, 'tabId')
@@ -1568,26 +1833,49 @@ classdef ChatUIController < handle
                 end
 
                 tabId = char(eventData.tabId);
-                fromTabId = '';
                 scrollPos = 0;
 
-                if isfield(eventData, 'fromTabId')
-                    fromTabId = char(eventData.fromTabId);
-                end
-                if isfield(eventData, 'scrollPosition')
+                if isfield(eventData, 'scrollPos')
+                    scrollPos = double(eventData.scrollPos);
+                elseif isfield(eventData, 'scrollPosition')
                     scrollPos = double(eventData.scrollPosition);
                 end
 
-                % Switch in Python (source of truth) with scroll position
+                % Switch in Python and get JS-ready session data
                 if ~isempty(obj.PythonBridge)
-                    obj.PythonBridge.switch_tab(fromTabId, tabId, scrollPos);
-                end
+                    % Get current active tab ID before switching
+                    currentState = obj.PythonBridge.get_all_tab_state();
+                    fromTabId = char(currentState{'activeTabId'});
 
-                obj.Logger.debug('ChatUIController', 'session_switched', struct(...
-                    'tabId', tabId, 'fromTabId', fromTabId));
+                    % Switch tab in Python - returns JavaScript-compatible dict
+                    pySessionData = obj.PythonBridge.switch_tab(fromTabId, tabId, scrollPos);
+
+                    % Convert using unified pyToJS() function
+                    if ~isempty(pySessionData)
+                        jsData = obj.pyToJS(pySessionData);
+
+                        % Log session switch with message count
+                        msgCount = 0;
+                        if isfield(jsData, 'messages')
+                            msgCount = numel(jsData.messages);
+                        end
+
+                        obj.Logger.info('ChatUIController', 'session_switched', struct(...
+                            'tabId', tabId, ...
+                            'fromTabId', fromTabId, ...
+                            'messageCount', msgCount));
+
+                        obj.sendToJS('sessionLoaded', jsData);
+                    end
+                end
             catch ME
                 obj.Logger.warn('ChatUIController', 'switch_session_error', struct(...
-                    'error', ME.message));
+                    'error', ME.message, ...
+                    'tabId', tabId));
+                % Send error to JS so user sees the problem
+                obj.sendToJS('sessionError', struct(...
+                    'error', ME.message, ...
+                    'tabId', tabId));
             end
         end
 
@@ -1658,9 +1946,8 @@ classdef ChatUIController < handle
         function handleRequestFullState(obj, ~)
             %HANDLEREQUESTFULLSTATE Return complete tab state to JavaScript
             %
-            %   Called by JavaScript on initialization to restore state after
-            %   uihtml component regeneration (resize, dock/undock).
-            %   Python is the source of truth for all tab state.
+            %   SIMPLIFIED: Python's to_js() now guarantees JavaScript-compatible output.
+            %   This handler is just a pass-through - get state from Python and send to JS.
 
             try
                 if isempty(obj.PythonBridge)
@@ -1669,35 +1956,26 @@ classdef ChatUIController < handle
                     return;
                 end
 
-                % Get complete state from Python
+                % Get complete state from Python (to_js() output)
                 pyState = obj.PythonBridge.get_all_tab_state();
-                matlabState = obj.pyDictToStruct(pyState);
 
-                % Convert Python list to MATLAB cell array
-                tabsList = {};
-                if isfield(matlabState, 'tabs')
-                    pyTabs = matlabState.tabs;
-                    if isa(pyTabs, 'py.list')
-                        tabsList = cell(pyTabs);
-                        % Convert each tab dict to struct
-                        for i = 1:length(tabsList)
-                            if isa(tabsList{i}, 'py.dict')
-                                tabsList{i} = obj.pyDictToStruct(tabsList{i});
-                            end
-                        end
+                % Convert using unified pyToJS() function
+                jsData = obj.pyToJS(pyState);
+
+                obj.sendToJS('fullStateResponse', jsData);
+
+                % Log with tab count
+                tabCount = 0;
+                if isfield(jsData, 'tabs')
+                    if iscell(jsData.tabs)
+                        tabCount = numel(jsData.tabs);
+                    elseif isstruct(jsData.tabs)
+                        tabCount = numel(jsData.tabs);
                     end
                 end
 
-                % Send to JavaScript
-                responseData = struct(...
-                    'tabs', {tabsList}, ...
-                    'activeTabId', char(matlabState.activeTabId), ...
-                    'nextTabNumber', double(matlabState.nextTabNumber));
-
-                obj.sendToJS('fullStateResponse', responseData);
-
                 obj.Logger.info('ChatUIController', 'full_state_sent', struct(...
-                    'tab_count', length(tabsList)));
+                    'tab_count', tabCount));
 
             catch ME
                 obj.Logger.error('ChatUIController', 'request_full_state_error', struct(...
@@ -1705,6 +1983,64 @@ classdef ChatUIController < handle
                 % Send empty state on error (JS will create initial tab)
                 obj.sendToJS('fullStateResponse', struct('tabs', {{}}, ...
                     'activeTabId', '', 'nextTabNumber', 1));
+            end
+        end
+
+        function handleRecoverSession(obj, eventData)
+            %HANDLERECOVERSESSION Recover a session by its session ID
+            %
+            %   SIMPLIFIED: Python's to_js() now guarantees JavaScript-compatible output.
+
+            try
+                if ~isfield(eventData, 'sessionId')
+                    obj.sendToJS('sessionRecoveryFailed', struct('sessionId', '', ...
+                        'error', 'No session ID provided'));
+                    return;
+                end
+
+                sessionId = char(eventData.sessionId);
+
+                if isempty(obj.PythonBridge)
+                    obj.sendToJS('sessionRecoveryFailed', struct('sessionId', sessionId, ...
+                        'error', 'Python bridge not available'));
+                    return;
+                end
+
+                % Try to recover the session from Python (returns to_js() output)
+                pySessionData = obj.PythonBridge.recover_session(sessionId);
+
+                if isempty(pySessionData) || isa(pySessionData, 'py.NoneType')
+                    obj.sendToJS('sessionRecoveryFailed', struct('sessionId', sessionId, ...
+                        'error', 'Session not found'));
+                    obj.Logger.warn('ChatUIController', 'session_recovery_failed', struct(...
+                        'session_id', sessionId));
+                    return;
+                end
+
+                % Convert using unified pyToJS() function
+                sessionData = obj.pyToJS(pySessionData);
+
+                % Send recovered session to JavaScript
+                obj.sendToJS('sessionRecovered', sessionData);
+
+                tabId = '';
+                if isfield(sessionData, 'tabId')
+                    tabId = sessionData.tabId;
+                end
+
+                obj.Logger.info('ChatUIController', 'session_recovered', struct(...
+                    'session_id', sessionId, ...
+                    'tab_id', tabId));
+
+            catch ME
+                obj.Logger.error('ChatUIController', 'recover_session_error', struct(...
+                    'error', ME.message));
+                sessionId = '';
+                if isfield(eventData, 'sessionId')
+                    sessionId = char(eventData.sessionId);
+                end
+                obj.sendToJS('sessionRecoveryFailed', struct('sessionId', sessionId, ...
+                    'error', ME.message));
             end
         end
 
@@ -1911,12 +2247,12 @@ classdef ChatUIController < handle
         end
 
         function addMessage(obj, role, content)
-            %ADDMESSAGE Add a message to the history
+            %ADDMESSAGE Add a message to the UI
+            %
+            %   Note: Messages are stored in Python, not MATLAB.
+            %   This method only sends the message to the JavaScript UI.
 
-            msg = struct('role', role, 'content', content, 'timestamp', now);
-            obj.Messages{end+1} = msg;
-
-            % Send to UI
+            % Send to UI for display
             obj.sendToJS('showMessage', struct('role', role, 'content', content));
         end
 
@@ -2110,6 +2446,7 @@ classdef ChatUIController < handle
 
         function s = pyDictToStruct(obj, pyDict)
             %PYDICTTOSTRUCT Convert Python dict to MATLAB struct (recursively)
+            %   DEPRECATED: Use pyToJS() for new code.
 
             if ~isa(pyDict, 'py.dict')
                 s = pyDict;
@@ -2126,6 +2463,201 @@ classdef ChatUIController < handle
                     s.(fields{i}) = obj.pyDictToStruct(fieldVal);
                 elseif isa(fieldVal, 'py.str')
                     s.(fields{i}) = char(fieldVal);
+                end
+            end
+        end
+
+        function jsData = pyToJS(obj, pyObj)
+            %PYTOJS Convert Python object to JavaScript-compatible MATLAB format
+            %
+            %   UNIFIED CONVERSION: This single method replaces all the previous
+            %   conversion functions (convertSessionToJS, convertPyDictToStruct,
+            %   convertPyListToCell, etc.).
+            %
+            %   Key features:
+            %   - Converts py.dict to MATLAB struct
+            %   - Converts py.list to MATLAB struct array (for proper JS array serialization)
+            %   - Handles all Python primitives (str, int, float, bool, None)
+            %   - Recursive conversion for nested structures
+            %
+            %   Usage:
+            %       jsData = obj.pyToJS(pySessionData);
+            %       obj.sendToJS('sessionLoaded', jsData);
+
+            % Handle None/NoneType
+            if isa(pyObj, 'py.NoneType') || (isa(pyObj, 'py.type') && pyObj == py.None)
+                jsData = [];
+                return;
+            end
+
+            % Try to catch py.None through comparison
+            try
+                if pyObj == py.None
+                    jsData = [];
+                    return;
+                end
+            catch
+                % Not comparable to py.None, continue processing
+            end
+
+            % Handle Python dict
+            if isa(pyObj, 'py.dict')
+                jsData = struct();
+                keys = cell(py.list(pyObj.keys()));
+
+                for i = 1:length(keys)
+                    key = char(keys{i});
+                    % Ensure key is valid MATLAB field name
+                    if isvarname(key)
+                        jsData.(key) = obj.pyToJS(pyObj{key});
+                    else
+                        % Convert invalid field names (e.g., with spaces or special chars)
+                        validKey = matlab.lang.makeValidName(key);
+                        jsData.(validKey) = obj.pyToJS(pyObj{key});
+                    end
+                end
+                return;
+            end
+
+            % Handle Python list
+            % Normalize struct fields then use JSON round-trip for proper array serialization
+            if isa(pyObj, 'py.list')
+                pyList = cell(pyObj);
+                n = length(pyList);
+
+                if n == 0
+                    jsData = {};  % Empty cell array for empty list
+                    return;
+                end
+
+                % Convert each item recursively
+                converted = cell(1, n);
+                for i = 1:n
+                    converted{i} = obj.pyToJS(pyList{i});
+                end
+
+                % Check if all items are structs - if so, normalize fields
+                allStructs = true;
+                for i = 1:n
+                    if ~isstruct(converted{i})
+                        allStructs = false;
+                        break;
+                    end
+                end
+
+                if allStructs && n > 0
+                    % CRITICAL: Normalize all structs to have the same fields AND types
+                    % This ensures struct array build succeeds and webwindow serializes correctly
+
+                    % Step 1: Collect all unique field names and determine field types
+                    allFields = {};
+                    fieldTypes = struct();  % Map field name -> 'cell', 'struct', 'double', etc.
+                    for i = 1:n
+                        fnames = fieldnames(converted{i});
+                        for j = 1:length(fnames)
+                            fname = fnames{j};
+                            if ~ismember(fname, allFields)
+                                allFields{end+1} = fname; %#ok<AGROW>
+                            end
+                            % Track the type of non-empty values
+                            val = converted{i}.(fname);
+                            if ~isempty(val)
+                                if isstruct(val)
+                                    fieldTypes.(fname) = 'struct';
+                                elseif iscell(val)
+                                    fieldTypes.(fname) = 'cell';
+                                else
+                                    fieldTypes.(fname) = 'other';
+                                end
+                            end
+                        end
+                    end
+
+                    % Step 2: Add missing fields with TYPE-COMPATIBLE empty values
+                    % This is critical: all fields must have same type across structs
+                    for i = 1:n
+                        for j = 1:length(allFields)
+                            fname = allFields{j};
+                            if ~isfield(converted{i}, fname)
+                                % Add missing field
+                                if isfield(fieldTypes, fname)
+                                    ftype = fieldTypes.(fname);
+                                    if strcmp(ftype, 'struct')
+                                        converted{i}.(fname) = struct([]);
+                                    elseif strcmp(ftype, 'cell')
+                                        converted{i}.(fname) = {};
+                                    else
+                                        converted{i}.(fname) = [];
+                                    end
+                                else
+                                    converted{i}.(fname) = [];
+                                end
+                            else
+                                % Field exists but might be empty with wrong type
+                                % Normalize empty values to match expected type
+                                val = converted{i}.(fname);
+                                if isempty(val) && isfield(fieldTypes, fname)
+                                    ftype = fieldTypes.(fname);
+                                    if strcmp(ftype, 'struct') && ~isstruct(val)
+                                        converted{i}.(fname) = struct([]);
+                                    elseif strcmp(ftype, 'cell') && ~iscell(val)
+                                        converted{i}.(fname) = {};
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+
+                % Use JSON round-trip to normalize the data structure
+                try
+                    jsonStr = jsonencode(converted);
+                    decoded = jsondecode(jsonStr);
+
+                    % Check if jsondecode returned a cell array (happens when values differ)
+                    % If so, manually build struct array for proper webwindow serialization
+                    if iscell(decoded) && ~isempty(decoded)
+                        % Manually build struct array from cell array
+                        % All structs now have the same field names after normalization
+                        try
+                            jsData = decoded{1};
+                            for i = 2:length(decoded)
+                                jsData(end+1) = decoded{i}; %#ok<AGROW>
+                            end
+                        catch
+                            % If struct array build fails, keep cell array
+                            jsData = decoded;
+                        end
+                    else
+                        jsData = decoded;
+                    end
+                catch ME
+                    % If JSON round-trip fails, log and return cell array
+                    warning('pyToJS: JSON round-trip failed: %s', ME.message);
+                    jsData = converted;
+                end
+                return;
+            end
+
+            % Handle Python primitives
+            if isa(pyObj, 'py.str')
+                jsData = char(pyObj);
+            elseif isa(pyObj, 'py.int')
+                jsData = double(pyObj);
+            elseif isa(pyObj, 'py.float')
+                jsData = double(pyObj);
+            elseif isa(pyObj, 'py.bool')
+                jsData = logical(pyObj);
+            else
+                % Unknown type - try to convert or pass through
+                try
+                    jsData = double(pyObj);
+                catch
+                    try
+                        jsData = char(pyObj);
+                    catch
+                        jsData = pyObj;
+                    end
                 end
             end
         end
