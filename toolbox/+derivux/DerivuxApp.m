@@ -114,12 +114,18 @@ classdef DerivuxApp < handle
                 obj.Logger.close();
             end
 
-            % Stop Python process
+            % Stop Python process and clean up sessions
             if ~isempty(obj.PythonBridge)
                 try
-                    obj.PythonBridge.stop_process();
+                    % Call shutdown() to clean up session temp files and state
+                    obj.PythonBridge.shutdown(5.0);
                 catch
-                    % Python may not be available
+                    % Fallback to stop_process if shutdown fails
+                    try
+                        obj.PythonBridge.stop_process();
+                    catch
+                        % Python may not be available
+                    end
                 end
             end
 
@@ -390,7 +396,11 @@ classdef DerivuxApp < handle
 
             persistent instance;
 
-            if isempty(instance) || ~isvalid(instance)
+            % Create new instance if:
+            % - No instance exists
+            % - Instance is invalid (deleted)
+            % - Instance was closed (IsOpen is false)
+            if isempty(instance) || ~isvalid(instance) || ~instance.IsOpen
                 instance = derivux.DerivuxApp();
             end
 
