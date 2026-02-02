@@ -1,7 +1,8 @@
 classdef Logger < handle
-    %LOGGER Singleton logger for structured JSON-lines logging
-    %   Provides application-wide logging with configurable verbosity,
+    %LOGGER Singleton logger for structured plain text logging
+    %   Provides application-wide logging with tab-separated format,
     %   automatic file rotation, and session correlation support.
+    %   No level filtering - all logs are written for easy debugging.
     %
     %   Usage:
     %       % Get the singleton instance
@@ -346,11 +347,51 @@ classdef Logger < handle
                 end
             end
         end
+
+        function writeRawEntry(obj, entry)
+            %WRITERAWENTRY Write a pre-formatted log entry to the file
+            %   Used for writing JavaScript log entries.
+            %
+            %   Input:
+            %       entry - struct with fields: ts, level, layer, session_id, etc.
+            %              OR string (pre-formatted plain text line)
+            %
+            %   No level filtering - all entries are written.
+
+            if ~obj.Config.Enabled
+                return;
+            end
+
+            try
+                % Handle both struct and pre-formatted string
+                if ischar(entry) || isstring(entry)
+                    plainText = string(entry);
+                else
+                    % Convert struct to plain text
+                    plainText = derivux.logging.LogFormatter.toPlainText(entry);
+                end
+
+                % Console output if enabled
+                if obj.Config.ConsoleOutput
+                    fprintf('%s\n', plainText);
+                end
+
+                % Write to file
+                obj.writeToFile(plainText);
+
+            catch ME
+                % Log failures shouldn't crash the application
+                if obj.Config.ConsoleOutput
+                    fprintf(2, 'Logger writeRawEntry error: %s\n', ME.message);
+                end
+            end
+        end
     end
 
     methods (Access = private)
         function log(obj, level, component, event, data, options)
             %LOG Core logging method
+            %   Note: No level filtering - all logs are written.
 
             arguments
                 obj
@@ -363,8 +404,8 @@ classdef Logger < handle
                 options.StackTrace (1,1) string = ""
             end
 
-            % Skip if disabled or below threshold
-            if ~obj.Config.Enabled || level < obj.Config.Level
+            % Skip only if disabled (no level filtering)
+            if ~obj.Config.Enabled
                 return;
             end
 
@@ -376,27 +417,26 @@ classdef Logger < handle
                     'TraceId', options.TraceId, ...
                     'StackTrace', options.StackTrace);
 
-                % Convert to JSON
-                jsonStr = derivux.logging.LogFormatter.toJson(entry);
+                % Convert to plain text (tab-separated)
+                plainText = derivux.logging.LogFormatter.toPlainText(entry);
 
                 % Console output if enabled
                 if obj.Config.ConsoleOutput
-                    fprintf('[%s] %s.%s: %s\n', string(level), component, event, jsonStr);
+                    fprintf('[%s] %s.%s: %s\n', string(level), component, event, plainText);
                 end
 
                 % Write to file
-                obj.writeToFile(jsonStr);
+                obj.writeToFile(plainText);
 
             catch ME
                 % Log failures shouldn't crash the application
-                if obj.Config.ConsoleOutput
-                    fprintf(2, 'Logger error: %s\n', ME.message);
-                end
+                % Always write to stderr for debugging log issues
+                fprintf(2, 'Logger error in %s.%s: %s\n', component, event, ME.message);
             end
         end
 
-        function writeToFile(obj, jsonStr)
-            %WRITETOFILE Write JSON string to log file
+        function writeToFile(obj, logLine)
+            %WRITETOFILE Write log line to log file
 
             % Ensure file is open
             if obj.FileHandle == -1
@@ -408,7 +448,7 @@ classdef Logger < handle
             end
 
             % Write line
-            fprintf(obj.FileHandle, '%s\n', jsonStr);
+            fprintf(obj.FileHandle, '%s\n', logLine);
 
             % Flush if configured
             if obj.Config.FlushImmediately
@@ -433,8 +473,7 @@ classdef Logger < handle
                 try
                     mkdir(dirPath);
                 catch ME
-                    warning('Logger:DirectoryCreateFailed', ...
-                        'Failed to create log directory: %s', ME.message);
+                    fprintf(2, 'Logger: Failed to create log directory %s: %s\n', dirPath, ME.message);
                     return;
                 end
             end
@@ -443,14 +482,12 @@ classdef Logger < handle
             try
                 obj.FileHandle = fopen(filePath, 'a', 'n', 'UTF-8');
                 if obj.FileHandle == -1
-                    warning('Logger:FileOpenFailed', ...
-                        'Failed to open log file: %s', filePath);
+                    fprintf(2, 'Logger: Failed to open log file: %s\n', filePath);
                 else
                     obj.CurrentFilePath = filePath;
                 end
             catch ME
-                warning('Logger:FileOpenFailed', ...
-                    'Failed to open log file: %s', ME.message);
+                fprintf(2, 'Logger: Error opening log file: %s\n', ME.message);
             end
         end
 

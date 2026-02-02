@@ -1,18 +1,59 @@
 classdef LogFormatter
-    %LOGFORMATTER Utility class for formatting log entries as JSON
-    %   Provides static methods for converting log data to JSON-lines format
-    %   suitable for machine parsing and behavioral reconstruction.
+    %LOGFORMATTER Utility class for formatting log entries
+    %   Provides static methods for converting log data to tab-separated
+    %   plain text format for human-readable logging.
+    %
+    %   Format: timestamp\tlevel\tlayer\tcomponent\tevent\tdata_fields
     %
     %   Example:
-    %       entry = struct('level', 'INFO', 'event', 'test');
-    %       jsonStr = derivux.logging.LogFormatter.toJson(entry);
+    %       entry = struct('level', 'INFO', 'component', 'App', 'event', 'test');
+    %       plainText = derivux.logging.LogFormatter.toPlainText(entry);
+    %       % Result: 2025-02-02T14:30:45.123456Z	INFO	matlab	App	test
     %
     %   See also: Logger, LogConfig
 
     methods (Static)
+        function plainText = toPlainText(entry)
+            %TOPLAINTEXT Convert log entry to tab-separated plain text
+            %   Format: timestamp\tlevel\tlayer\tcomponent\tevent\tdata_fields
+            %
+            %   Input:
+            %       entry - struct with fields: ts, level, layer, component, event, etc.
+            %
+            %   Output:
+            %       plainText - Tab-separated string for human-readable logging
+
+            arguments
+                entry struct
+            end
+
+            try
+                % Extract required fields with defaults
+                ts = derivux.logging.LogFormatter.getFieldOrDefault(entry, 'ts', '');
+                level = derivux.logging.LogFormatter.getFieldOrDefault(entry, 'level', 'INFO');
+                layer = derivux.logging.LogFormatter.getFieldOrDefault(entry, 'layer', 'matlab');
+                component = derivux.logging.LogFormatter.getFieldOrDefault(entry, 'component', 'unknown');
+                event = derivux.logging.LogFormatter.getFieldOrDefault(entry, 'event', 'unknown');
+
+                % Format data fields as key=value pairs
+                dataStr = derivux.logging.LogFormatter.formatDataFields(entry);
+
+                % Build tab-separated line (convert all to char for sprintf safety)
+                plainText = sprintf('%s\t%s\t%s\t%s\t%s\t%s', ...
+                    char(ts), upper(char(string(level))), char(layer), ...
+                    char(component), char(event), char(dataStr));
+            catch ME
+                % Fallback: create minimal log line on error
+                plainText = sprintf('%s\tERROR\tmatlab\tLogFormatter\tformat_error\terror="%s"', ...
+                    char(datetime('now', 'TimeZone', 'UTC', 'Format', 'yyyy-MM-dd''T''HH:mm:ss.SSS''Z''')), ...
+                    strrep(ME.message, '"', ''''));
+            end
+        end
+
         function jsonStr = toJson(data)
             %TOJSON Convert data structure to JSON string
             %   Handles MATLAB-specific types and ensures proper encoding.
+            %   Kept for backwards compatibility and debugging.
             %
             %   Input:
             %       data - struct, cell, or scalar value
@@ -74,6 +115,7 @@ classdef LogFormatter
             entry = struct();
             entry.ts = derivux.logging.LogFormatter.isoTimestamp();
             entry.level = levelStr;
+            entry.layer = "matlab";  % Unified logging: identifies this as MATLAB layer
 
             if options.SessionId ~= ""
                 entry.session_id = options.SessionId;
@@ -198,6 +240,111 @@ classdef LogFormatter
     end
 
     methods (Static, Access = private)
+        function val = getFieldOrDefault(s, fieldName, defaultVal)
+            %GETFIELDORDEFAULT Get struct field or return default
+            if isfield(s, fieldName)
+                val = s.(fieldName);
+            else
+                val = defaultVal;
+            end
+        end
+
+        function dataStr = formatDataFields(entry)
+            %FORMATDATAFIELDS Format entry fields as key=value pairs
+            %   Extracts data, duration_ms, trace_id, session_id, stack_trace
+            %   and formats them as comma-separated key=value pairs.
+
+            parts = {};
+
+            % Add session_id if present
+            if isfield(entry, 'session_id') && ~isempty(entry.session_id)
+                parts{end+1} = sprintf('session_id=%s', entry.session_id);
+            end
+
+            % Add trace_id if present
+            if isfield(entry, 'trace_id') && ~isempty(entry.trace_id)
+                parts{end+1} = sprintf('trace_id=%s', entry.trace_id);
+            end
+
+            % Add duration_ms if present
+            if isfield(entry, 'duration_ms') && ~isempty(entry.duration_ms)
+                parts{end+1} = sprintf('duration_ms=%.3f', entry.duration_ms);
+            end
+
+            % Add data fields if present
+            if isfield(entry, 'data') && isstruct(entry.data)
+                dataFields = fieldnames(entry.data);
+                for i = 1:numel(dataFields)
+                    fieldName = dataFields{i};
+                    fieldValue = entry.data.(fieldName);
+                    formattedValue = derivux.logging.LogFormatter.formatValue(fieldValue);
+                    parts{end+1} = sprintf('%s=%s', fieldName, formattedValue);
+                end
+            end
+
+            % Add stack_trace if present (at end, may be long)
+            if isfield(entry, 'stack_trace') && ~isempty(entry.stack_trace)
+                % Truncate stack trace for plain text and escape newlines
+                stackStr = regexprep(string(entry.stack_trace), '\n', '\\n');
+                if strlength(stackStr) > 200
+                    stackStr = extractBefore(stackStr, 197) + "...";
+                end
+                parts{end+1} = sprintf('stack_trace="%s"', stackStr);
+            end
+
+            dataStr = strjoin(parts, ', ');
+        end
+
+        function str = formatValue(value)
+            %FORMATVALUE Format a single value for plain text output
+            if ischar(value) || isstring(value)
+                strVal = string(value);
+                % Quote strings with spaces or special chars
+                if contains(strVal, {' ', ',', '=', '"', char(9), char(10)})
+                    % Escape quotes and newlines
+                    strVal = strrep(strVal, '"', '\"');
+                    strVal = strrep(strVal, newline, '\n');
+                    strVal = strrep(strVal, char(13), '\r');
+                    str = sprintf('"%s"', strVal);
+                else
+                    str = char(strVal);
+                end
+            elseif isnumeric(value) && isscalar(value)
+                if isnan(value)
+                    str = 'NaN';
+                elseif isinf(value)
+                    str = 'Inf';
+                elseif value == floor(value)
+                    str = sprintf('%d', value);
+                else
+                    str = sprintf('%.3f', value);
+                end
+            elseif islogical(value) && isscalar(value)
+                if value
+                    str = 'true';
+                else
+                    str = 'false';
+                end
+            elseif isstruct(value)
+                % Nested struct - use JSON for compactness
+                try
+                    str = jsonencode(value);
+                catch
+                    str = '<struct>';
+                end
+            elseif iscell(value)
+                str = sprintf('[%d items]', numel(value));
+            elseif isnumeric(value)
+                str = sprintf('[%s]', strjoin(string(size(value)), 'x'));
+            else
+                try
+                    str = string(value);
+                catch
+                    str = sprintf('<%s>', class(value));
+                end
+            end
+        end
+
         function jsonStr = manualEncode(data)
             %MANUALENCODE Fallback JSON encoder for problematic data
 

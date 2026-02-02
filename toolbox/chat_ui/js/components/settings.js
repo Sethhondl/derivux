@@ -192,6 +192,16 @@ var Settings = (function() {
             logSensitiveEl.checked = settings.logSensitiveData !== false;
         }
 
+        // Configure JavaScript logger (unified logging)
+        if (typeof Logger !== 'undefined') {
+            Logger.configure({
+                enabled: settings.loggingEnabled !== false,
+                level: settings.logLevel || 'INFO',
+                logSensitiveData: settings.logSensitiveData !== false,
+                sessionId: settings.sessionId || ''
+            });
+        }
+
         // Auto-execute
         var autoExecEl = document.getElementById('auto-execute-checkbox');
         if (autoExecEl) {

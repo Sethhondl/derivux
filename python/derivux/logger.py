@@ -1,9 +1,14 @@
 """
-Structured JSON-lines logger for Derivux MATLAB Python backend.
+Structured plain text logger for Derivux MATLAB Python backend.
 
-This module provides a logging system that outputs JSON-lines format logs
-for machine parsing and behavioral reconstruction. It correlates with
-MATLAB-side logging via shared session IDs.
+This module provides a logging system that outputs tab-separated plain text
+for human-readable logging. It correlates with MATLAB-side logging via shared
+session IDs. No level filtering is applied - all logs are written.
+
+Format: timestamp\tlevel\tlayer\tcomponent\tevent\tdata_fields
+
+Example output:
+    2025-02-02T14:30:45.123Z	INFO	python	bridge	message_received	length=150
 
 Usage:
     from derivux.logger import get_logger, set_session_id
@@ -126,7 +131,7 @@ class StructuredLogger:
     def __init__(self):
         self._lock = threading.RLock()
         self._session_id: str = self._generate_session_id()
-        self._level: LogLevel = LogLevel.INFO
+        self._level: LogLevel = LogLevel.TRACE  # Default to TRACE for full visibility
         self._enabled: bool = True
         self._log_sensitive_data: bool = True
         self._log_directory: Optional[Path] = None
@@ -412,18 +417,19 @@ class StructuredLogger:
         duration_ms: Optional[float] = None,
         trace_id: Optional[str] = None,
     ) -> None:
-        """Core logging method."""
-        if not self._enabled or level < self._level:
+        """Core logging method. No level filtering - all logs are written."""
+        if not self._enabled:
             return
 
         try:
-            entry = self._create_entry(level, component, event, data, duration_ms, trace_id)
-            json_str = json.dumps(entry, default=str)
+            plain_text = self._create_plain_text_entry(
+                level, component, event, data, duration_ms, trace_id
+            )
 
             if self._console_output:
-                print(f"[{level.name}] {component}.{event}: {json_str}")
+                print(plain_text)
 
-            self._write_to_file(json_str)
+            self._write_to_file(plain_text)
 
         except Exception as e:
             if self._console_output:
@@ -442,6 +448,7 @@ class StructuredLogger:
         entry: Dict[str, Any] = {
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             "level": level.name,
+            "layer": "python",  # Unified logging: identifies this as Python layer
             "session_id": self._session_id,
             "component": component,
             "event": event,
@@ -461,6 +468,76 @@ class StructuredLogger:
             entry["trace_id"] = trace_id
 
         return entry
+
+    def _create_plain_text_entry(
+        self,
+        level: LogLevel,
+        component: str,
+        event: str,
+        data: Optional[Dict[str, Any]] = None,
+        duration_ms: Optional[float] = None,
+        trace_id: Optional[str] = None,
+    ) -> str:
+        """Create plain text log entry (tab-separated).
+
+        Format: timestamp\tlevel\tlayer\tcomponent\tevent\tdata_fields
+        """
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+        # Build data fields as key=value pairs
+        data_parts: list[str] = []
+
+        # Add session_id
+        if self._session_id:
+            data_parts.append(f"session_id={self._session_id}")
+
+        # Add trace_id
+        if trace_id:
+            data_parts.append(f"trace_id={trace_id}")
+
+        # Add duration_ms
+        if duration_ms is not None:
+            data_parts.append(f"duration_ms={duration_ms:.3f}")
+
+        # Add data fields
+        if data:
+            sanitized = self._sanitize_data(data) if self._log_sensitive_data else self._redact_sensitive(data)
+            for key, value in sanitized.items():
+                formatted_value = self._format_value(value)
+                data_parts.append(f"{key}={formatted_value}")
+
+        data_str = ", ".join(data_parts)
+
+        # Build tab-separated line
+        return f"{ts}\t{level.name}\tpython\t{component}\t{event}\t{data_str}"
+
+    def _format_value(self, value: Any) -> str:
+        """Format a value for plain text output."""
+        if isinstance(value, str):
+            # Quote strings with spaces or special chars
+            if any(c in value for c in [' ', ',', '=', '"', '\t', '\n']):
+                escaped = value.replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r')
+                return f'"{escaped}"'
+            return value
+        elif isinstance(value, bool):
+            return "true" if value else "false"
+        elif isinstance(value, (int, float)):
+            if isinstance(value, float):
+                return f"{value:.3f}"
+            return str(value)
+        elif isinstance(value, dict):
+            # Use JSON for nested structures
+            try:
+                return json.dumps(value, default=str)
+            except Exception:
+                return "<dict>"
+        elif isinstance(value, (list, tuple)):
+            return f"[{len(value)} items]"
+        else:
+            try:
+                return str(value)
+            except Exception:
+                return f"<{type(value).__name__}>"
 
     def _sanitize_data(self, data: Any) -> Any:
         """Sanitize data for JSON encoding."""
@@ -555,7 +632,7 @@ class StructuredLogger:
             # Default to logs/ in project root
             log_dir = self._get_default_log_directory()
 
-        return log_dir / f"python_{self._session_id}.jsonl"
+        return log_dir / f"derivux_{self._session_id}.log"
 
     def _get_default_log_directory(self) -> Path:
         """Get default log directory (project root/logs)."""

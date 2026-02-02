@@ -14,8 +14,9 @@ classdef LogConfig < handle
         % Logging enabled/disabled
         Enabled (1,1) logical = true
 
-        % Minimum level to log (messages below this are ignored)
-        Level (1,1) derivux.logging.LogLevel = derivux.logging.LogLevel.INFO
+        % Log level (kept for labeling, but no filtering is applied)
+        % All logs are written regardless of level
+        Level (1,1) derivux.logging.LogLevel = derivux.logging.LogLevel.TRACE
 
         % Directory for log files (empty = default logs/ in project)
         LogDirectory (1,1) string = ""
@@ -78,8 +79,8 @@ classdef LogConfig < handle
                 mkdir(logDir);
             end
 
-            % Create filename with session ID
-            filename = sprintf('matlab_%s.jsonl', obj.SessionId);
+            % Create filename with session ID (unified logging: all layers write to same file)
+            filename = sprintf('derivux_%s.log', obj.SessionId);
             path = fullfile(logDir, filename);
             obj.CachedLogFilePath = path;
         end
@@ -87,7 +88,7 @@ classdef LogConfig < handle
         function reset(obj)
             %RESET Reset configuration to defaults
             obj.Enabled = true;
-            obj.Level = derivux.logging.LogLevel.INFO;
+            obj.Level = derivux.logging.LogLevel.TRACE;
             obj.LogDirectory = "";
             obj.LogSensitiveData = true;
             obj.MaxFileSize = 10485760;
@@ -154,8 +155,9 @@ classdef LogConfig < handle
             currentDir = fileparts(mfilename('fullpath'));
 
             % Navigate up from +logging to project root
-            % +logging -> +derivux -> toolbox -> project root
-            projectRoot = fullfile(currentDir, '..', '..', '..', '..');
+            % LogConfig.m is in: toolbox/+derivux/+logging/
+            % So: +logging -> +derivux -> toolbox -> project root (3 levels)
+            projectRoot = fullfile(currentDir, '..', '..', '..');
             projectRoot = char(java.io.File(projectRoot).getCanonicalPath());
 
             % Check if CLAUDE.md exists to verify we found project root
