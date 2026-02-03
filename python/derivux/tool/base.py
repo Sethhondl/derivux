@@ -287,8 +287,8 @@ class Tool(ABC):
             # Validate arguments
             validated_args = self.validate_args(args)
 
-            # Check engine requirement
-            if self.requires_engine and ctx.engine is None:
+            # Check engine requirement (subprocess_client provides MATLAB execution)
+            if self.requires_engine and not ctx.subprocess_client:
                 return ToolResult.error(
                     "MATLAB engine not connected",
                     code="ENGINE_NOT_CONNECTED"

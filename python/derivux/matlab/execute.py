@@ -1,24 +1,29 @@
 """MATLAB code execution tool.
 
 Provides the primary tool for executing MATLAB code with:
-- Async execution with timeout
-- Workspace change detection
+- Subprocess-based execution (avoids MATLAB↔Python deadlock)
 - Output capture and formatting
-- Figure capture
-- Progress reporting
+- Figure capture via worker process
+
+Architecture Note:
+    This tool uses a subprocess architecture where a separate Python process
+    (worker.py) connects to MATLAB via the Engine API. This is necessary because
+    when Python runs inside MATLAB (via the bridge), calling back into MATLAB
+    via the Engine API causes a deadlock.
+
+    The flow is:
+    1. Tool receives execution request
+    2. SubprocessEngineClient sends request to worker via pipes
+    3. Worker executes code in MATLAB and returns results
+    4. Tool formats and returns results to Claude
 """
 
 import asyncio
-import base64
 import logging
-import tempfile
-import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from ..tool.base import Tool, ToolResult, ToolCategory, ParameterDef
 from ..tool.context import ToolContext
-from ..engine.workspace import WorkspaceManager
-from ..engine.errors import MatlabExecutionError, MatlabTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +32,9 @@ class MatlabExecuteTool(Tool):
     """Execute MATLAB code in the connected MATLAB session.
 
     This is the primary tool for running MATLAB code. It:
-    - Tracks workspace changes before/after execution
+    - Executes code via subprocess (avoids deadlock)
     - Captures stdout/stderr output
     - Captures any figures created
-    - Reports progress for long operations
     - Handles timeouts gracefully
 
     Example usage by Claude:
@@ -58,13 +62,6 @@ class MatlabExecuteTool(Tool):
             required=False,
             default=True
         ),
-        "track_workspace": ParameterDef(
-            name="track_workspace",
-            description="Whether to track workspace changes",
-            type="boolean",
-            required=False,
-            default=True
-        ),
         "timeout": ParameterDef(
             name="timeout",
             description="Execution timeout in seconds",
@@ -75,64 +72,60 @@ class MatlabExecuteTool(Tool):
     }
 
     async def execute(self, args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
-        """Execute MATLAB code with tracking."""
+        """Execute MATLAB code via subprocess."""
         code = args.get("code", "")
         capture_figures = args.get("capture_figures", True)
-        track_workspace = args.get("track_workspace", True)
         timeout = args.get("timeout", 30.0)
 
         if not code.strip():
             return ToolResult.error("No code provided")
 
-        ctx.report_progress(0, 100, "Preparing execution...")
+        if not ctx.subprocess_client:
+            return ToolResult.error("No MATLAB connection available")
 
-        # Initialize workspace manager if tracking
-        workspace_mgr = None
-        if track_workspace and ctx.engine:
-            workspace_mgr = WorkspaceManager(ctx.engine)
-            await workspace_mgr.take_snapshot()
+        return await self._execute_via_subprocess(ctx, code, capture_figures, timeout)
 
-        # Set up headless mode if capturing figures
-        if capture_figures:
-            await ctx.engine.eval(
-                "set(0, 'DefaultFigureVisible', 'off');",
-                capture_output=False
-            )
-
-        ctx.report_progress(10, 100, "Executing code...")
+    async def _execute_via_subprocess(
+        self,
+        ctx: ToolContext,
+        code: str,
+        capture_figures: bool,
+        timeout: float
+    ) -> ToolResult:
+        """Execute code via subprocess client."""
+        logger.debug("Executing MATLAB code via subprocess (length=%d)", len(code))
 
         try:
-            # Execute the code
-            output = await ctx.engine.eval(code, timeout=timeout)
+            result = await ctx.subprocess_client.execute(
+                code,
+                capture_figures=capture_figures,
+                timeout=timeout
+            )
 
-            ctx.raise_if_cancelled()
-            ctx.report_progress(70, 100, "Processing results...")
+            if not result.success:
+                logger.debug("MATLAB execution failed: %s", result.error)
+                return ToolResult.error(f"MATLAB Error: {result.error}")
 
             # Build result content
             content: List[Dict[str, Any]] = []
 
             # Add code output
-            if output.strip():
+            if result.output and result.output.strip():
                 content.append({
                     "type": "text",
-                    "text": f"Output:\n```\n{output.strip()}\n```"
+                    "text": f"Output:\n```\n{result.output.strip()}\n```"
                 })
 
-            # Capture figures if any
-            if capture_figures:
-                figures = await self._capture_figures(ctx)
-                content.extend(figures)
-
-            # Get workspace changes
-            if workspace_mgr:
-                changes = await workspace_mgr.get_changes()
-                if changes.has_changes:
-                    content.append({
-                        "type": "text",
-                        "text": f"Workspace: {changes.summary()}"
-                    })
-
-            ctx.report_progress(100, 100, "Complete")
+            # Add figures
+            for fig in result.figures:
+                content.append({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": fig.get("media_type", "image/png"),
+                        "data": fig.get("data", "")
+                    }
+                })
 
             # If no content, indicate success
             if not content:
@@ -143,103 +136,9 @@ class MatlabExecuteTool(Tool):
 
             return ToolResult(content=content)
 
-        except MatlabTimeoutError as e:
-            return ToolResult.error(
-                f"Execution timed out after {timeout}s. Consider breaking the code into smaller pieces.",
-                code="TIMEOUT"
-            )
-
-        except MatlabExecutionError as e:
-            return ToolResult.error(
-                f"MATLAB Error: {e.message}",
-                code="MATLAB_ERROR"
-            )
-
-        except asyncio.CancelledError:
-            return ToolResult.error("Execution cancelled", code="CANCELLED")
-
-        finally:
-            # Restore figure visibility
-            if capture_figures:
-                try:
-                    await ctx.engine.eval(
-                        "set(0, 'DefaultFigureVisible', 'on');",
-                        capture_output=False,
-                        timeout=5.0
-                    )
-                except Exception:
-                    pass
-
-    async def _capture_figures(self, ctx: ToolContext) -> List[Dict[str, Any]]:
-        """Capture any open figures as images.
-
-        Returns:
-            List of image content blocks
-        """
-        content = []
-
-        try:
-            # Get list of open figures
-            result = await ctx.engine.eval(
-                "disp(num2str(get(0, 'Children')'));",
-                capture_output=True,
-                timeout=5.0
-            )
-
-            if not result.strip():
-                return content
-
-            # Parse figure handles
-            try:
-                handles = [float(h) for h in result.strip().split()]
-            except ValueError:
-                return content
-
-            # Capture each figure
-            for i, handle in enumerate(handles[:5]):  # Limit to 5 figures
-                ctx.raise_if_cancelled()
-
-                with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
-                    tmp_path = tmp.name
-
-                try:
-                    safe_path = ctx.engine.escape_path(tmp_path)
-                    await ctx.engine.eval(
-                        f"print({int(handle)}, '-dpng', '-r100', {safe_path});",
-                        capture_output=False,
-                        timeout=10.0
-                    )
-
-                    # Read and encode
-                    if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
-                        with open(tmp_path, 'rb') as f:
-                            image_data = base64.b64encode(f.read()).decode('utf-8')
-
-                        content.append({
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/png",
-                                "data": image_data
-                            }
-                        })
-
-                finally:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-
-            # Close captured figures
-            if handles:
-                await ctx.engine.eval(
-                    "close all;",
-                    capture_output=False,
-                    timeout=5.0
-                )
-
         except Exception as e:
-            logger.warning(f"Error capturing figures: {e}")
-
-        return content
+            logger.exception("Subprocess execution error: %s", e)
+            return ToolResult.error(f"Execution error: {e}")
 
 
 class MatlabEvalTool(Tool):
@@ -265,18 +164,25 @@ class MatlabEvalTool(Tool):
     }
 
     async def execute(self, args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
-        """Execute a quick MATLAB expression."""
+        """Execute a quick MATLAB expression via subprocess."""
         expr = args.get("expression", "")
 
         if not expr.strip():
             return ToolResult.error("No expression provided")
 
+        if not ctx.subprocess_client:
+            return ToolResult.error("No MATLAB connection available")
+
         try:
-            output = await ctx.engine.eval(expr, timeout=self.timeout)
-            return ToolResult.text(output if output.strip() else "OK")
-
-        except MatlabExecutionError as e:
-            return ToolResult.error(f"MATLAB Error: {e.message}")
-
-        except MatlabTimeoutError:
-            return ToolResult.error("Expression timed out")
+            result = await ctx.subprocess_client.execute(
+                expr,
+                capture_figures=False,
+                timeout=self.timeout
+            )
+            if result.success:
+                return ToolResult.text(result.output if result.output.strip() else "OK")
+            else:
+                return ToolResult.error(f"MATLAB Error: {result.error}")
+        except Exception as e:
+            logger.exception("Eval execution error: %s", e)
+            return ToolResult.error(f"Execution error: {e}")

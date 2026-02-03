@@ -441,29 +441,143 @@ except ImportError:
     create_sdk_mcp_server = None
 
 
-class _ToolDefWrapper:
-    """Wrapper to make tool schema dicts compatible with Claude SDK.
+class _McpToolAdapter:
+    """Adapter bridging Tool classes to SDK-compatible MCP tools.
 
-    The Claude SDK's create_sdk_mcp_server expects tool definitions with
-    a .name attribute, but our to_schema() returns plain dicts. This wrapper
-    provides attribute access to dict keys.
+    The Claude SDK's MCP server requires tools with BOTH:
+    1. Schema attributes (name, description, input_schema)
+    2. An async execute(args) method
+
+    The old _ToolDefWrapper only provided schema attributes. When Claude
+    called a tool, the SDK had no executor → timeout → "MCP not active".
+
+    This adapter provides both, using the existing Tool infrastructure
+    (context, validation, engine pool) while exposing the SDK interface.
 
     Example:
-        schema = {"name": "matlab_execute", "description": "..."}
-        wrapper = _ToolDefWrapper(schema)
-        print(wrapper.name)  # "matlab_execute"
+        adapter = _McpToolAdapter(MatlabExecuteTool, processor)
+        print(adapter.name)  # "matlab_execute"
+        result = await adapter.execute({"code": "disp('hello')"})
     """
 
-    def __init__(self, schema: Dict[str, Any]):
-        self._schema = schema
+    def __init__(self, tool_class: type, processor: 'SessionProcessor'):
+        """Initialize the adapter.
 
-    def __getattr__(self, name: str) -> Any:
-        if name.startswith('_'):
-            raise AttributeError(name)
+        Args:
+            tool_class: The Tool subclass to adapt
+            processor: Reference to SessionProcessor for session context
+        """
+        self._tool_class = tool_class
+        self._processor = processor
+        self._logger = get_logger()
+
+        # Extract schema from tool - create instance once for schema
+        tool_instance = tool_class()
+        schema = tool_instance.to_schema()
+
+        # Expose schema as attributes (SDK requirement)
+        self.name = schema['name']
+        self.description = schema['description']
+        self.input_schema = schema['input_schema']
+
+        # SDK calls tool_def.handler(args) - point to our execute method
+        self.handler = self.execute
+
+    async def execute(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Execute the tool - called by SDK when Claude invokes it.
+
+        Args:
+            args: Arguments from Claude
+
+        Returns:
+            SDK-compatible result with 'content' and 'is_error' keys
+        """
+        from ..engine.subprocess_client import get_subprocess_client, initialize_subprocess_engine
+        from ..tool.context import ToolContextBuilder
+        import uuid
+
+        tool_id = self._tool_class.id if hasattr(self._tool_class, 'id') else self.name
+        invocation_id = str(uuid.uuid4())[:8]
+
+        self._logger.debug("_McpToolAdapter", "execute_start", {
+            "tool": tool_id,
+            "invocation_id": invocation_id,
+            "args_keys": list(args.keys()),
+        })
+
         try:
-            return self._schema[name]
-        except KeyError:
-            raise AttributeError(f"'{type(self).__name__}' has no attribute '{name}'")
+            # Check if tool requires MATLAB engine
+            requires_engine = getattr(self._tool_class, 'requires_engine', False)
+            subprocess_client = None
+
+            if requires_engine:
+                # Use subprocess client for MATLAB execution (avoids deadlock)
+                client = get_subprocess_client()
+
+                self._logger.debug("_McpToolAdapter", "checking_subprocess", {
+                    "tool": tool_id,
+                    "is_running": client.is_running,
+                    "is_connected": client.is_connected,
+                })
+
+                if not client.is_connected:
+                    self._logger.info("_McpToolAdapter", "initializing_subprocess", {
+                        "tool": tool_id,
+                    })
+                    connected = await initialize_subprocess_engine()
+                    if not connected:
+                        self._logger.warn("_McpToolAdapter", "engine_not_connected", {
+                            "tool": tool_id,
+                        })
+                        return {
+                            "content": [{"type": "text", "text": "Error: MATLAB engine not connected. Please ensure MATLAB is running with a shared engine."}],
+                            "is_error": True
+                        }
+
+                self._logger.debug("_McpToolAdapter", "subprocess_ready", {
+                    "tool": tool_id,
+                    "session": client.session_name,
+                })
+                subprocess_client = client
+
+            # Build execution context
+            builder = (ToolContextBuilder()
+                .with_session(self._processor.session_id or "")
+                .with_tool(tool_id)
+                .with_invocation(invocation_id))
+
+            if subprocess_client:
+                builder = builder.with_subprocess_client(subprocess_client)
+
+            ctx = builder.build()
+
+            # Execute the tool
+            tool = self._tool_class()
+            result = await tool(args, ctx)
+
+            self._logger.debug("_McpToolAdapter", "execute_complete", {
+                "tool": tool_id,
+                "invocation_id": invocation_id,
+                "is_error": result.is_error,
+                "content_blocks": len(result.content),
+            })
+
+            # Return in SDK format
+            return {
+                "content": result.content,
+                "is_error": result.is_error
+            }
+
+        except Exception as e:
+            self._logger.error("_McpToolAdapter", "execute_error", {
+                "tool": tool_id,
+                "invocation_id": invocation_id,
+                "error": str(e),
+            })
+            return {
+                "content": [{"type": "text", "text": f"Error executing {tool_id}: {e}"}],
+                "is_error": True
+            }
 
 
 def find_claude_cli() -> Optional[str]:
@@ -764,10 +878,10 @@ class SessionProcessor:
                             tool_name = block.name
                             tool_args = block.input if hasattr(block, 'input') else {}
 
-                            # Log tool call at DEBUG level
+                            # Log tool call at DEBUG level with full arguments
                             self._logger.debug("SessionProcessor", "tool_call_start", {
                                 "tool_name": tool_name,
-                                "has_args": bool(tool_args),
+                                "tool_args": tool_args,
                             })
 
                             is_doom_loop = self._doom_loop_state.record_tool_call(
@@ -813,6 +927,40 @@ class SessionProcessor:
                             yield {"type": "tool_use", "name": tool_name, "args": tool_args}
 
             elif msg_type in ('ToolResult', 'McpToolResult', 'McpToolResultMessage'):
+                # Log tool result for debugging MCP tool failures
+                is_error = getattr(message, 'is_error', False)
+                error_text = None
+                content_types = []
+
+                if hasattr(message, 'content'):
+                    for block in message.content:
+                        if isinstance(block, dict):
+                            block_type = block.get('type', 'unknown')
+                            content_types.append(block_type)
+                            if block_type == 'text' and not error_text:
+                                # Capture first text for error context (truncated)
+                                text = block.get('text', '')
+                                if 'error' in text.lower() or 'failed' in text.lower():
+                                    is_error = True
+                                    error_text = text[:200] if len(text) > 200 else text
+                        elif hasattr(block, 'type'):
+                            content_types.append(block.type)
+
+                log_data = {
+                    "msg_type": msg_type,
+                    "is_error": is_error,
+                    "content_types": content_types,
+                    "block_count": len(message.content) if hasattr(message, 'content') else 0,
+                }
+                if error_text:
+                    log_data["error_preview"] = error_text
+
+                if is_error:
+                    self._logger.warn("SessionProcessor", "tool_result_error", log_data)
+                else:
+                    self._logger.debug("SessionProcessor", "tool_result_received", log_data)
+
+                # Extract images from tool results
                 if hasattr(message, 'content'):
                     for block in message.content:
                         if isinstance(block, dict):
@@ -933,23 +1081,33 @@ class SessionProcessor:
         return cleaned.strip(), {'options': options, 'style': 'buttons'}
 
     def _create_mcp_server(self):
-        """Create MCP server with MATLAB/Simulink tools."""
-        # Import new tool classes
+        """Create MCP server with MATLAB/Simulink tools.
+
+        Uses _McpToolAdapter to bridge tool classes to the SDK interface.
+        Each adapter provides BOTH schema attributes AND an execute() method,
+        which is required for the SDK to actually invoke the tools.
+        """
+        # Import tool class getters
         from ..matlab import get_all_matlab_tools
         from ..simulink import get_all_simulink_tools
 
         # Get all tool classes
         tool_classes = get_all_matlab_tools() + get_all_simulink_tools()
 
-        # Convert tool classes to SDK-compatible tool definitions
-        # The SDK expects objects with .name attribute, not plain dicts
+        # Create adapters with BOTH schema AND executor
+        # The key fix: _McpToolAdapter provides execute() method
         all_tools = []
         for tool_class in tool_classes:
-            tool_instance = tool_class()
-            schema = tool_instance.to_schema()
-            # Wrap dict in a simple object with .name attribute
-            tool_def = _ToolDefWrapper(schema)
-            all_tools.append(tool_def)
+            tool_adapter = _McpToolAdapter(
+                tool_class=tool_class,
+                processor=self
+            )
+            all_tools.append(tool_adapter)
+
+        self._logger.info("SessionProcessor", "mcp_server_created", {
+            "tool_count": len(all_tools),
+            "tool_names": [t.name for t in all_tools],
+        })
 
         return create_sdk_mcp_server(
             name="matlab",

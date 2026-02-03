@@ -6,13 +6,17 @@ designed to be called from MATLAB via py.derivux.* syntax.
 
 Architecture:
 - core/: Event bus, state management, named errors
-- engine/: MATLAB Engine pooling, async execution, workspace management
+- engine/: Subprocess-based MATLAB execution (avoids deadlock in MATLAB bridge)
 - tool/: Tool base class, context, registry
-- matlab/: MATLAB-specific tools (execute, workspace, intelligence)
+- matlab/: MATLAB-specific tools (execute, workspace)
 - simulink/: Simulink tools (model, layout, capture, hierarchy, simulation)
 - session/: Claude SDK session management
 - agent/: Agent registry and routing
 - permission/: Permission system
+
+The subprocess architecture is necessary because Python runs inside MATLAB
+(via the bridge), and calling back into MATLAB via matlab.engine causes deadlock.
+A separate worker process handles MATLAB engine connections.
 
 Requires the Claude Agent SDK for native tool support.
 """
@@ -56,20 +60,14 @@ from .core import (
     AgentError,
 )
 
-# Engine (new async MATLAB integration)
+# Engine (subprocess-based MATLAB integration)
 from .engine import (
-    # Executor
-    MatlabExecutor,
-    MATLAB_AVAILABLE,
-    # Pool
-    MatlabEnginePool,
-    get_engine_pool,
-    initialize_pool,
-    shutdown_pool,
-    # Workspace
-    WorkspaceManager,
-    VariableInfo,
-    WorkspaceChanges,
+    # Subprocess client
+    SubprocessEngineClient,
+    ExecutionResult,
+    get_subprocess_client,
+    initialize_subprocess_engine,
+    shutdown_subprocess_engine,
     # Errors
     MatlabError,
     MatlabExecutionError,
@@ -128,16 +126,12 @@ __all__ = [
     "SessionError",
     "ToolError",
     "AgentError",
-    # Engine
-    "MatlabExecutor",
-    "MATLAB_AVAILABLE",
-    "MatlabEnginePool",
-    "get_engine_pool",
-    "initialize_pool",
-    "shutdown_pool",
-    "WorkspaceManager",
-    "VariableInfo",
-    "WorkspaceChanges",
+    # Engine (subprocess)
+    "SubprocessEngineClient",
+    "ExecutionResult",
+    "get_subprocess_client",
+    "initialize_subprocess_engine",
+    "shutdown_subprocess_engine",
     "MatlabError",
     "MatlabExecutionError",
     "MatlabTimeoutError",

@@ -39,7 +39,7 @@ from .tool.builtin import register_builtin_tools
 # Import utilities
 from .image_queue import poll_images, clear_images
 from .logger import get_logger, configure_logger
-from .engine import set_headless_mode as _set_headless_mode
+# Note: set_headless_mode was removed - figure capture is handled by subprocess worker
 
 # Check SDK availability
 try:
@@ -124,6 +124,11 @@ class MatlabBridge:
         self._processor = SessionProcessor(model=self._current_model)
         self._start_persistent_loop()
 
+        # Engine pool initialization is DEFERRED - cannot connect to MATLAB
+        # while we're inside a MATLAB->Python call (would deadlock).
+        # Pool will be initialized on first tool use or explicit call.
+        self._engine_pool_initialized = False
+
         self._logger.info("MatlabBridge", "bridge_initialized", {
             "sdk_available": AGENT_SDK_AVAILABLE,
             "model": self._current_model,
@@ -171,6 +176,27 @@ class MatlabBridge:
 
         # Log debug state for troubleshooting
         self._logger.info("MatlabBridge", "agent_registry_state", Agent.debug_state())
+
+    def connect_engine(self) -> bool:
+        """Legacy method - no longer needed with subprocess architecture.
+
+        The subprocess engine client is now used instead, which initializes
+        lazily on first tool use. This avoids the deadlock that occurs when
+        Python (called by MATLAB) tries to connect back to MATLAB.
+
+        Returns:
+            True (no-op for compatibility)
+        """
+        self._logger.info("MatlabBridge", "connect_engine_called", {
+            "message": "Using subprocess architecture - engine connects on first tool use"
+        })
+        return True
+
+    def is_engine_connected(self) -> bool:
+        """Check if the subprocess engine client is connected."""
+        from .engine.subprocess_client import get_subprocess_client
+        client = get_subprocess_client()
+        return client.is_connected
 
     def _start_persistent_loop(self) -> None:
         """Start a persistent event loop in a background thread."""
@@ -470,6 +496,7 @@ class MatlabBridge:
 
                 text_parts = []
                 images = []
+                tool_uses = []
 
                 async for content in self._processor.query(full_prompt):
                     if self._interrupt_requested:
@@ -491,6 +518,11 @@ class MatlabBridge:
                             tool_text = f"\n[Using tool: {content.get('name', 'unknown')}]\n"
                             self._async_chunks.append(tool_text)
                             text_parts.append(tool_text)
+                            # Accumulate full tool use data for logging
+                            tool_uses.append({
+                                "name": content.get('name', 'unknown'),
+                                "args": content.get('args', {})
+                            })
 
                 response_text = ''.join(text_parts)
 
@@ -508,7 +540,10 @@ class MatlabBridge:
 
                 self._logger.info("MatlabBridge", "async_complete", {
                     "agent_name": agent_name,
+                    "response_text": response_text,
                     "response_length": len(response_text),
+                    "tool_uses": tool_uses,
+                    "tool_use_count": len(tool_uses),
                     "image_count": len(images),
                 })
 
@@ -830,8 +865,12 @@ class MatlabBridge:
         return self._current_model
 
     def set_headless_mode(self, enabled: bool) -> None:
-        """Set headless mode for figure/model window suppression."""
-        _set_headless_mode(enabled)
+        """Set headless mode for figure/model window suppression.
+
+        Note: This is now a no-op. Figure capture is handled by the subprocess
+        worker, which manages figure visibility automatically.
+        """
+        pass  # No longer needed - subprocess worker handles figure capture
 
     def get_conversation_turns(self) -> int:
         """Get the current conversation turn count."""

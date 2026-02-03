@@ -24,7 +24,7 @@ from datetime import datetime
 from ..core.bus import EventBus, Events, get_ui_bus
 
 if TYPE_CHECKING:
-    from ..engine.executor import MatlabExecutor
+    from ..engine.subprocess_client import SubprocessEngineClient
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +63,8 @@ class ToolContext:
     tool_id: str
     invocation_id: str = ""  # Unique ID for this specific invocation
 
-    # Resources
-    engine: Optional['MatlabExecutor'] = None
+    # Resources - MATLAB execution via subprocess (avoids deadlock in MATLAB bridge)
+    subprocess_client: Optional['SubprocessEngineClient'] = None
     bus: EventBus = field(default_factory=get_ui_bus)
 
     # Cancellation
@@ -225,7 +225,7 @@ class ToolContextBuilder:
         self._session_id: str = ""
         self._tool_id: str = ""
         self._invocation_id: str = ""
-        self._engine: Optional['MatlabExecutor'] = None
+        self._subprocess_client: Optional['SubprocessEngineClient'] = None
         self._bus: Optional[EventBus] = None
         self._progress_callback: Optional[Callable] = None
         self._permission_callback: Optional[Callable] = None
@@ -242,8 +242,9 @@ class ToolContextBuilder:
         self._invocation_id = invocation_id
         return self
 
-    def with_engine(self, engine: 'MatlabExecutor') -> 'ToolContextBuilder':
-        self._engine = engine
+    def with_subprocess_client(self, client: 'SubprocessEngineClient') -> 'ToolContextBuilder':
+        """Set subprocess client for MATLAB execution (recommended)."""
+        self._subprocess_client = client
         return self
 
     def with_bus(self, bus: EventBus) -> 'ToolContextBuilder':
@@ -272,7 +273,7 @@ class ToolContextBuilder:
             session_id=self._session_id,
             tool_id=self._tool_id,
             invocation_id=self._invocation_id or str(uuid.uuid4())[:8],
-            engine=self._engine,
+            subprocess_client=self._subprocess_client,
             bus=self._bus or get_ui_bus(),
         )
 

@@ -1,27 +1,24 @@
 """MATLAB Engine integration module.
 
-Provides async execution, connection pooling, and workspace management
-for MATLAB operations:
+Provides subprocess-based MATLAB execution to avoid deadlock when
+Python runs inside MATLAB (via the bridge).
 
-- MatlabExecutor: Async code execution with timeout
-- MatlabEnginePool: Connection pooling for concurrent operations
-- WorkspaceManager: Workspace state tracking and change detection
+Architecture:
+    - SubprocessEngineClient: Communicates with worker process via pipes
+    - worker.py: Separate Python process that connects to MATLAB engine
 
 Example:
-    from derivux.engine import initialize_pool, get_engine_pool
+    from derivux.engine.subprocess_client import (
+        get_subprocess_client,
+        initialize_subprocess_engine,
+    )
 
-    # Initialize on startup
-    await initialize_pool(pool_size=2)
+    # Initialize subprocess connection to MATLAB
+    await initialize_subprocess_engine()
 
-    # Use the pool
-    pool = get_engine_pool()
-    async with pool.acquire() as executor:
-        result = await executor.eval("magic(3)")
-        workspace = WorkspaceManager(executor)
-        changes = await workspace.get_changes()
-
-    # Shutdown on exit
-    await shutdown_pool()
+    # Execute code
+    client = get_subprocess_client()
+    result = await client.execute("magic(3)")
 """
 
 from .errors import (
@@ -43,27 +40,12 @@ from .errors import (
     SimulinkExportError,
 )
 
-from .executor import (
-    MatlabExecutor,
+from .subprocess_client import (
+    SubprocessEngineClient,
     ExecutionResult,
-    MATLAB_AVAILABLE,
-    set_headless_mode,
-    get_headless_mode,
-)
-
-from .manager import (
-    MatlabEnginePool,
-    PooledEngine,
-    get_engine_pool,
-    initialize_pool,
-    shutdown_pool,
-    reset_pool,
-)
-
-from .workspace import (
-    WorkspaceManager,
-    VariableInfo,
-    WorkspaceChanges,
+    get_subprocess_client,
+    initialize_subprocess_engine,
+    shutdown_subprocess_engine,
 )
 
 __all__ = [
@@ -81,19 +63,10 @@ __all__ = [
     "SimulinkBlockNotFoundError",
     "SimulinkSimulationError",
     "SimulinkExportError",
-    # Executor
-    "MatlabExecutor",
+    # Subprocess client
+    "SubprocessEngineClient",
     "ExecutionResult",
-    "MATLAB_AVAILABLE",
-    # Pool
-    "MatlabEnginePool",
-    "PooledEngine",
-    "get_engine_pool",
-    "initialize_pool",
-    "shutdown_pool",
-    "reset_pool",
-    # Workspace
-    "WorkspaceManager",
-    "VariableInfo",
-    "WorkspaceChanges",
+    "get_subprocess_client",
+    "initialize_subprocess_engine",
+    "shutdown_subprocess_engine",
 ]
