@@ -198,6 +198,36 @@ class MatlabBridge:
         client = get_subprocess_client()
         return client.is_connected
 
+    def restart_engine(self) -> bool:
+        """Force restart the subprocess engine - recovers from stuck state.
+
+        Call this from MATLAB when the agent can't execute MATLAB code.
+        Returns True if successfully restarted and reconnected.
+        """
+        from .engine.subprocess_client import restart_subprocess_engine
+
+        self._logger.info("MatlabBridge", "restart_engine_requested", {})
+
+        try:
+            if not self._loop or not self._loop.is_running():
+                self._start_persistent_loop()
+
+            future = asyncio.run_coroutine_threadsafe(
+                restart_subprocess_engine(), self._loop
+            )
+            success = future.result(timeout=30.0)
+
+            self._logger.info("MatlabBridge", "restart_engine_complete", {
+                "success": success
+            })
+            return success
+
+        except Exception as e:
+            self._logger.error("MatlabBridge", "restart_engine_error", {
+                "error": str(e)
+            })
+            return False
+
     def _start_persistent_loop(self) -> None:
         """Start a persistent event loop in a background thread."""
         def run_loop():
@@ -734,6 +764,21 @@ class MatlabBridge:
                 self._logger.warn("MatlabBridge", "session_store_cleanup_error", {
                     "error": str(e)
                 })
+
+        # Shutdown subprocess engine client
+        # This must happen before the event loop is shut down
+        try:
+            from .engine.subprocess_client import shutdown_subprocess_engine
+            if self._loop and self._loop.is_running():
+                future = asyncio.run_coroutine_threadsafe(
+                    shutdown_subprocess_engine(), self._loop
+                )
+                future.result(timeout=3.0)  # Wait up to 3 seconds
+                self._logger.info("MatlabBridge", "subprocess_engine_shutdown", {})
+        except Exception as e:
+            self._logger.warn("MatlabBridge", "subprocess_shutdown_error", {
+                "error": str(e)
+            })
 
         clean_shutdown = self._shutdown_event_loop(timeout)
 
@@ -1383,6 +1428,52 @@ class MatlabBridge:
             )
         except SessionError:
             self._logger.warn("MatlabBridge", "add_question_group_error", {
+                "tab_id": tab_id
+            })
+            return False
+
+    def add_streaming_image(
+        self,
+        tab_id: str,
+        data: str,
+        media_type: str = "image/png",
+        caption: str = "",
+        alt_text: str = "",
+        source_tool: str = ""
+    ) -> bool:
+        """Add an image to the current streaming message for persistence.
+
+        Images sent to JavaScript during streaming are ephemeral - they're
+        displayed but lost on tab switch or refresh. This method queues them
+        to be attached to the assistant message when streaming finalizes.
+
+        Called from MATLAB's ChatUIController.sendImage() method.
+
+        Args:
+            tab_id: Tab ID for the streaming session
+            data: Base64-encoded image data
+            media_type: MIME type (e.g., 'image/png')
+            caption: Figure caption for display below the image
+            alt_text: Accessibility text for screen readers
+            source_tool: Origin tool ('matlab_execute' or 'simulink_capture')
+
+        Returns:
+            True if image was queued, False if not streaming or error
+        """
+        if not tab_id:
+            return False
+
+        try:
+            return self._session_state.add_pending_image(
+                tab_id=str(tab_id),
+                data=str(data),
+                media_type=str(media_type) if media_type else "image/png",
+                caption=str(caption) if caption else "",
+                alt_text=str(alt_text) if alt_text else "",
+                source_tool=str(source_tool) if source_tool else ""
+            )
+        except SessionError:
+            self._logger.warn("MatlabBridge", "add_streaming_image_error", {
                 "tab_id": tab_id
             })
             return False

@@ -58,11 +58,28 @@ class SubprocessEngineClient:
     @property
     def is_running(self) -> bool:
         """Check if the worker process is running."""
-        return self._process is not None and self._process.returncode is None
+        if self._process is None:
+            return False
+        # Poll to update returncode (handles external kills)
+        try:
+            # For asyncio.subprocess.Process, we check returncode directly
+            # returncode is set to None while running, and to exit code when done
+            if self._process.returncode is not None:
+                # Process has exited - clean up stale state
+                self._connected = False
+                self._session_name = None
+                return False
+            return True
+        except Exception:
+            return False
 
     @property
     def is_connected(self) -> bool:
         """Check if connected to MATLAB."""
+        # Can't be connected if process isn't running
+        if not self.is_running:
+            self._connected = False
+            self._session_name = None
         return self._connected
 
     @property
@@ -205,20 +222,44 @@ class SubprocessEngineClient:
             "capture_figures": capture_figures
         }, timeout=timeout)
 
-        if response:
-            logger.debug("SubprocessClient.execute: success=%s", response.get("success"))
-
         if response is None:
             return ExecutionResult(
                 success=False,
                 error="No response from worker"
             )
 
+        # Process figures: read file paths and convert to base64 data
+        figures = response.get("figures", [])
+        processed_figures = []
+        for fig in figures:
+            if "file_path" in fig:
+                # Worker passed a file path to avoid JSON buffer overflow
+                file_path = fig["file_path"]
+                try:
+                    import base64
+                    with open(file_path, "rb") as f:
+                        img_data = base64.b64encode(f.read()).decode("utf-8")
+                    # Replace file_path with data
+                    processed_fig = {k: v for k, v in fig.items() if k != "file_path"}
+                    processed_fig["data"] = img_data
+                    processed_figures.append(processed_fig)
+                    # Clean up temp file
+                    try:
+                        import os
+                        os.unlink(file_path)
+                    except Exception:
+                        pass
+                except Exception as e:
+                    logger.warning("Failed to read figure file %s: %s", file_path, e)
+            else:
+                # Already has data embedded (legacy format)
+                processed_figures.append(fig)
+
         return ExecutionResult(
             success=response.get("success", False),
             output=response.get("output", ""),
             error=response.get("error", ""),
-            figures=response.get("figures", [])
+            figures=processed_figures
         )
 
     async def eval(self, expression: str, timeout: float = 30.0) -> Any:
@@ -430,3 +471,26 @@ async def shutdown_subprocess_engine() -> None:
     if _global_client is not None:
         await _global_client.stop()
         _global_client = None
+
+
+async def restart_subprocess_engine(session_name: Optional[str] = None) -> bool:
+    """Force restart the subprocess engine - kills existing and starts fresh.
+
+    Use this when the subprocess gets stuck or stops responding.
+
+    Args:
+        session_name: Optional specific session to connect to
+
+    Returns:
+        True if restarted and connected successfully
+    """
+    logger.info("Force restarting subprocess engine...")
+
+    # Shutdown existing client (force kill if needed)
+    await shutdown_subprocess_engine()
+
+    # Small delay to ensure clean state
+    await asyncio.sleep(0.5)
+
+    # Initialize fresh
+    return await initialize_subprocess_engine(session_name)

@@ -555,11 +555,25 @@ class _McpToolAdapter:
             tool = self._tool_class()
             result = await tool(args, ctx)
 
+            # Push images to the queue for streaming (SDK doesn't yield tool results)
+            # This ensures images appear in the UI during streaming
+            from ..image_queue import push_image
+            image_count = 0
+            for block in result.content:
+                if isinstance(block, dict) and block.get('type') == 'image':
+                    # Push to queue with source structure expected by ChatUIController
+                    push_image({
+                        "type": "image",
+                        "source": block.get('source', {})
+                    })
+                    image_count += 1
+
             self._logger.debug("_McpToolAdapter", "execute_complete", {
                 "tool": tool_id,
                 "invocation_id": invocation_id,
                 "is_error": result.is_error,
                 "content_blocks": len(result.content),
+                "images_queued": image_count,
             })
 
             # Return in SDK format
