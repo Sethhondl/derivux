@@ -14,6 +14,13 @@ var Markdown = (function() {
     // Track if we're inside an unclosed code block during streaming
     var _inCodeBlock = false;
 
+    // Incremental streaming state
+    var _streamState = {
+        processedLength: 0,      // How much text we've fully processed
+        lastCompleteLineEnd: 0,  // Index of last complete line boundary
+        pendingHtml: ''          // HTML for the pending (incomplete) line
+    };
+
     /**
      * Reset block ID counter (call when starting new message)
      */
@@ -202,6 +209,11 @@ var Markdown = (function() {
      */
     function resetStreamingState() {
         _inCodeBlock = false;
+        _streamState = {
+            processedLength: 0,
+            lastCompleteLineEnd: 0,
+            pendingHtml: ''
+        };
     }
 
     /**
@@ -303,6 +315,87 @@ var Markdown = (function() {
 
         // No tool markers - use regular streaming parse
         return { html: parseStreamingSection(fullText), mode: 'replace' };
+    }
+
+    /**
+     * Incremental streaming append - only parses NEW content
+     * Much more efficient than re-parsing full text on every chunk
+     * @param {string} fullText - Complete accumulated text
+     * @param {string} newChunk - Just the new chunk (optional, for optimization)
+     * @returns {Object} { html: string, newHtml: string, mode: 'append'|'replace' }
+     */
+    function appendStreamingIncremental(fullText, newChunk) {
+        if (!fullText) {
+            return { html: '', newHtml: '', mode: 'replace' };
+        }
+
+        // If text contains tool markers or code blocks, fall back to full re-parse
+        // These require context-aware parsing that's hard to do incrementally
+        if (hasToolMarkers(fullText) || /```/.test(fullText)) {
+            var result = appendStreaming(fullText);
+            return {
+                html: result.html,
+                newHtml: result.html,
+                mode: 'replace'
+            };
+        }
+
+        // Find the last complete line boundary
+        var lastNewline = fullText.lastIndexOf('\n');
+
+        if (lastNewline === -1) {
+            // No complete lines - just inline parse the whole thing
+            var inlineHtml = parseInline(fullText);
+            return {
+                html: '<span class="pending-line">' + inlineHtml + '</span>',
+                newHtml: inlineHtml,
+                mode: 'replace'  // Must replace since it's all pending
+            };
+        }
+
+        // Check if we have new complete lines since last parse
+        if (lastNewline > _streamState.lastCompleteLineEnd) {
+            // New complete lines available
+            var completeLines = fullText.substring(0, lastNewline + 1);
+            var pendingLine = fullText.substring(lastNewline + 1);
+
+            // Parse only the NEW complete lines (optimization)
+            var newCompleteLines = fullText.substring(_streamState.lastCompleteLineEnd, lastNewline + 1);
+            var newCompleteParsed = '';
+
+            if (newCompleteLines.trim()) {
+                newCompleteParsed = parse(newCompleteLines);
+            }
+
+            // Update state
+            _streamState.lastCompleteLineEnd = lastNewline + 1;
+
+            // Build pending line HTML
+            var pendingHtml = '';
+            if (pendingLine) {
+                pendingHtml = '<span class="pending-line">' + parseInline(pendingLine) + '</span>';
+            }
+
+            // For complete lines, we return the parsed HTML plus pending
+            var fullHtml = parse(completeLines) + pendingHtml;
+
+            return {
+                html: fullHtml,
+                newHtml: newCompleteParsed,
+                mode: newCompleteParsed ? 'append' : 'replace'
+            };
+        } else {
+            // Only pending line changed - just update that part
+            var pendingText = fullText.substring(lastNewline + 1);
+            var pendingParsed = parseInline(pendingText);
+
+            return {
+                html: parse(fullText.substring(0, lastNewline + 1)) +
+                    '<span class="pending-line">' + pendingParsed + '</span>',
+                newHtml: pendingParsed,
+                mode: 'pending-only'  // Special mode: only pending line changed
+            };
+        }
     }
 
     // Pattern for tool call markers
@@ -417,6 +510,7 @@ var Markdown = (function() {
         splitByToolMarkers: splitByToolMarkers,
         append: append,
         appendStreaming: appendStreaming,
+        appendStreamingIncremental: appendStreamingIncremental,
         escapeHtml: escapeHtml,
         createCodeBlockHTML: createCodeBlockHTML,
         toPlainText: toPlainText,

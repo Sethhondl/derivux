@@ -14,6 +14,38 @@ var Messages = (function() {
     // Streaming recovery flag (prevents double-append on resize)
     var _streamingRecoveryInProgress = false;
 
+    // Reusable modal element (created once, reused)
+    var _imageModal = null;
+
+    // Image ID counter for unique IDs
+    var _imageIdCounter = 0;
+
+    /**
+     * Generate unique image ID
+     * @returns {string} Unique image ID
+     */
+    function generateImageId() {
+        _imageIdCounter++;
+        return 'img-' + Date.now() + '-' + _imageIdCounter;
+    }
+
+    /**
+     * Safe wrapper for markdown parsing with error boundary
+     * @param {string} content - Content to parse
+     * @param {Function} parseFn - Parse function to use
+     * @returns {string} Parsed HTML or escaped fallback
+     */
+    function safeMarkdownParse(content, parseFn) {
+        if (!content) return '';
+        try {
+            return parseFn(content);
+        } catch (e) {
+            console.error('Markdown parse error:', e);
+            // Fallback to escaped plain text
+            return Markdown.escapeHtml(content);
+        }
+    }
+
     /**
      * Initialize the messages component
      */
@@ -65,7 +97,67 @@ var Messages = (function() {
     }
 
     /**
-     * Expand image in a modal overlay
+     * Get or create the reusable image modal
+     * Modal is created once and reused for better performance
+     * @returns {HTMLElement} The modal element
+     */
+    function getOrCreateModal() {
+        if (_imageModal) return _imageModal;
+
+        // Create modal structure once
+        var modal = document.createElement('div');
+        modal.className = 'image-modal';
+        modal.id = 'image-modal';
+        modal.style.display = 'none';
+
+        var modalContent = document.createElement('div');
+        modalContent.className = 'image-modal-content';
+
+        var modalImg = document.createElement('img');
+        modalImg.id = 'modal-image';
+        modalImg.alt = 'Expanded image';
+
+        var captionDiv = document.createElement('div');
+        captionDiv.className = 'image-modal-caption';
+        captionDiv.id = 'modal-caption';
+
+        var actions = document.createElement('div');
+        actions.className = 'image-modal-actions';
+        actions.innerHTML =
+            '<button class="modal-btn" id="modal-download-btn">' +
+            '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
+            '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>' +
+            'Download</button>' +
+            '<button class="modal-btn" id="modal-close-btn">Close</button>';
+
+        modalContent.appendChild(modalImg);
+        modalContent.appendChild(captionDiv);
+        modalContent.appendChild(actions);
+        modal.appendChild(modalContent);
+
+        // Close on background click
+        modal.addEventListener('click', function(e) {
+            if (e.target === modal) {
+                closeImageModal();
+            }
+        });
+
+        // Handle button clicks
+        modal.querySelector('#modal-close-btn').addEventListener('click', closeImageModal);
+        modal.querySelector('#modal-download-btn').addEventListener('click', function() {
+            var currentImageId = modal.dataset.currentImageId;
+            if (currentImageId) {
+                downloadImage(currentImageId);
+            }
+        });
+
+        document.body.appendChild(modal);
+        _imageModal = modal;
+        return modal;
+    }
+
+    /**
+     * Expand image in a modal overlay (reuses single modal element)
      * @param {string} imageId - ID of the image to expand
      */
     function expandImage(imageId) {
@@ -82,71 +174,58 @@ var Messages = (function() {
             }
         }
 
-        // Create modal
-        var modal = document.createElement('div');
-        modal.className = 'image-modal';
-        modal.id = 'image-modal';
+        // Get or create modal
+        var modal = getOrCreateModal();
 
-        var modalContent = document.createElement('div');
-        modalContent.className = 'image-modal-content';
+        // Update modal content
+        var modalImg = modal.querySelector('#modal-image');
+        var captionDiv = modal.querySelector('#modal-caption');
 
-        var modalImg = document.createElement('img');
         modalImg.src = img.src;
         modalImg.alt = img.alt;
+        captionDiv.textContent = caption;
+        captionDiv.style.display = caption ? 'block' : 'none';
 
-        modalContent.appendChild(modalImg);
+        // Store current image ID for download
+        modal.dataset.currentImageId = imageId;
 
-        // Add caption if present
-        if (caption) {
-            var captionDiv = document.createElement('div');
-            captionDiv.className = 'image-modal-caption';
-            captionDiv.textContent = caption;
-            modalContent.appendChild(captionDiv);
-        }
-
-        // Add action buttons
-        var actions = document.createElement('div');
-        actions.className = 'image-modal-actions';
-        actions.innerHTML =
-            '<button class="modal-btn" data-action="download-modal" data-image-id="' + imageId + '">' +
-            '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
-            '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>' +
-            'Download</button>' +
-            '<button class="modal-btn" data-action="close-modal">Close</button>';
-
-        modalContent.appendChild(actions);
-        modal.appendChild(modalContent);
-
-        // Close on background click
-        modal.addEventListener('click', function(e) {
-            if (e.target === modal) {
-                closeImageModal();
-            }
-        });
-
-        // Handle modal button clicks
-        actions.addEventListener('click', function(e) {
-            var btn = e.target.closest('[data-action]');
-            if (!btn) return;
-
-            if (btn.dataset.action === 'close-modal') {
-                closeImageModal();
-            } else if (btn.dataset.action === 'download-modal') {
-                downloadImage(btn.dataset.imageId);
-            }
-        });
-
-        document.body.appendChild(modal);
+        // Show modal
+        modal.style.display = 'flex';
     }
 
     /**
-     * Close the image modal if open
+     * Close the image modal
      */
     function closeImageModal() {
-        var modal = document.getElementById('image-modal');
-        if (modal) {
-            modal.remove();
+        if (_imageModal) {
+            _imageModal.style.display = 'none';
         }
+    }
+
+    /**
+     * Sanitize text for use as a filename
+     * Handles Unicode characters and special cases
+     * @param {string} text - Text to sanitize
+     * @returns {string} Safe filename
+     */
+    function sanitizeFilename(text) {
+        if (!text) return 'figure';
+
+        return text
+            // Normalize Unicode characters
+            .normalize('NFD')
+            // Remove diacritical marks
+            .replace(/[\u0300-\u036f]/g, '')
+            // Convert to lowercase
+            .toLowerCase()
+            // Replace whitespace and unsafe chars with underscore
+            .replace(/[^a-z0-9]+/g, '_')
+            // Remove leading/trailing underscores
+            .replace(/^_+|_+$/g, '')
+            // Limit length
+            .substring(0, 50)
+            // Default if empty after sanitization
+            || 'figure';
     }
 
     /**
@@ -163,12 +242,7 @@ var Messages = (function() {
         if (figure) {
             var figcaption = figure.querySelector('.image-caption');
             if (figcaption && figcaption.textContent) {
-                // Sanitize caption for filename
-                filename = figcaption.textContent
-                    .toLowerCase()
-                    .replace(/[^a-z0-9]+/g, '_')
-                    .replace(/^_|_$/g, '')
-                    .substring(0, 50);
+                filename = sanitizeFilename(figcaption.textContent);
             }
         }
 
@@ -324,21 +398,32 @@ var Messages = (function() {
     function addAssistantMessage(content) {
         if (!historyEl) return;
 
-        // Strip [OPTIONS] markup - buttons are rendered separately
-        var cleanContent = stripOptionsMarkup(content);
+        try {
+            // Strip [OPTIONS] markup - buttons are rendered separately
+            var cleanContent = stripOptionsMarkup(content);
 
-        var messageDiv = document.createElement('div');
-        messageDiv.className = 'message assistant';
+            var messageDiv = document.createElement('div');
+            messageDiv.className = 'message assistant';
 
-        var contentDiv = document.createElement('div');
-        contentDiv.className = 'message-content';
-        contentDiv.innerHTML = Markdown.parseHybrid(cleanContent);
+            var contentDiv = document.createElement('div');
+            contentDiv.className = 'message-content';
+            contentDiv.innerHTML = safeMarkdownParse(cleanContent, Markdown.parseHybrid);
 
-        messageDiv.appendChild(contentDiv);
-        historyEl.appendChild(messageDiv);
+            messageDiv.appendChild(contentDiv);
+            historyEl.appendChild(messageDiv);
 
-        // Process code blocks for syntax highlighting and auto-execute
-        CodeBlocks.processCodeBlocks(messageDiv);
+            // Process code blocks for syntax highlighting and auto-execute
+            if (typeof CodeBlocks !== 'undefined') {
+                CodeBlocks.processCodeBlocks(messageDiv);
+            }
+        } catch (e) {
+            console.error('Error adding assistant message:', e);
+            // Fallback: show raw content
+            var fallbackDiv = document.createElement('div');
+            fallbackDiv.className = 'message assistant error-fallback';
+            fallbackDiv.textContent = content;
+            historyEl.appendChild(fallbackDiv);
+        }
 
         scrollToBottom();
     }
@@ -385,7 +470,7 @@ var Messages = (function() {
 
     /**
      * Append text to the streaming message with real-time markdown
-     * Uses line-by-line parsing for progressive rendering
+     * Uses incremental parsing for better performance on large messages
      * @param {string} chunk - New text chunk
      * @param {string} fullText - Complete accumulated text
      */
@@ -404,11 +489,29 @@ var Messages = (function() {
 
         if (!textDiv) return;
 
-        // Use streaming-aware markdown with line-by-line parsing
-        var result = Markdown.appendStreaming(fullText);
+        try {
+            // Use incremental parser for better performance
+            // Falls back to full re-parse for complex content (code blocks, tool markers)
+            var result = Markdown.appendStreamingIncremental(fullText, chunk);
 
-        // Always replace content (streaming uses full text approach)
-        textDiv.innerHTML = result.html + '<span class="streaming-cursor"></span>';
+            if (result.mode === 'pending-only') {
+                // Only the pending line changed - update just that part
+                var pendingSpan = textDiv.querySelector('.pending-line');
+                if (pendingSpan) {
+                    pendingSpan.innerHTML = result.newHtml;
+                } else {
+                    // No pending span, do full replace
+                    textDiv.innerHTML = result.html + '<span class="streaming-cursor"></span>';
+                }
+            } else {
+                // Full replace needed (structural change or complex content)
+                textDiv.innerHTML = result.html + '<span class="streaming-cursor"></span>';
+            }
+        } catch (e) {
+            console.error('Error in streaming append:', e);
+            // Fallback: escape and append raw text
+            textDiv.innerHTML = Markdown.escapeHtml(fullText) + '<span class="streaming-cursor"></span>';
+        }
 
         scrollToBottom();
     }
@@ -423,30 +526,134 @@ var Messages = (function() {
 
         if (!messageDiv) return;
 
-        // Remove streaming identifiers
-        messageDiv.removeAttribute('id');
-        if (contentDiv) contentDiv.removeAttribute('id');
+        try {
+            // Remove streaming identifiers
+            messageDiv.removeAttribute('id');
+            if (contentDiv) contentDiv.removeAttribute('id');
 
-        if (textDiv) {
-            textDiv.removeAttribute('id');
+            if (textDiv) {
+                textDiv.removeAttribute('id');
 
-            // Remove cursor
-            var cursor = textDiv.querySelector('.streaming-cursor');
-            if (cursor) cursor.remove();
+                // Remove cursor
+                var cursor = textDiv.querySelector('.streaming-cursor');
+                if (cursor) cursor.remove();
 
-            // Use raw accumulated text from State (preserves markdown structure)
-            // textContent loses markdown syntax that was already converted to HTML during streaming
-            // Fallback to textContent if state is unavailable
-            var currentText = State.get('chat.streamContent', '') || textDiv.textContent || '';
-            var cleanText = stripOptionsMarkup(currentText);
-            // Tool markers get simple styling, prose gets full markdown
-            textDiv.innerHTML = Markdown.parseHybrid(cleanText);
+                // Use raw accumulated text from State (preserves markdown structure)
+                // textContent loses markdown syntax that was already converted to HTML during streaming
+                // Fallback to textContent if state is unavailable
+                var currentText = State.get('chat.streamContent', '') || textDiv.textContent || '';
+                var cleanText = stripOptionsMarkup(currentText);
+                // Tool markers get simple styling, prose gets full markdown
+                textDiv.innerHTML = safeMarkdownParse(cleanText, Markdown.parseHybrid);
+            }
+
+            // Process code blocks
+            if (typeof CodeBlocks !== 'undefined') {
+                CodeBlocks.processCodeBlocks(messageDiv);
+            }
+        } catch (e) {
+            console.error('Error finalizing streaming:', e);
+            // Leave content as-is on error rather than losing it
         }
 
-        // Process code blocks
-        CodeBlocks.processCodeBlocks(messageDiv);
-
         scrollToBottom();
+    }
+
+    /**
+     * Unified image rendering - creates image element and adds to container
+     * Used by both streaming and session recovery for consistency
+     * @param {Object} imageData - Image data with media_type, data, caption, alt_text, source_tool, id
+     * @param {HTMLElement} container - Container to add image to
+     * @param {HTMLElement} [insertBefore] - Optional element to insert before
+     * @returns {HTMLElement} The created image container
+     */
+    function renderImageToContainer(imageData, container, insertBefore) {
+        if (!container || !imageData) return null;
+
+        try {
+            var mediaType = imageData.media_type || 'image/png';
+            var src;
+
+            // Support both base64 data and image IDs (for lazy loading)
+            if (imageData.data) {
+                src = 'data:' + mediaType + ';base64,' + imageData.data;
+            } else if (imageData.id && typeof Bridge !== 'undefined' && Bridge.getImageById) {
+                // Lazy load from ImageStore via Python bridge
+                // For now, use placeholder - actual lazy loading will be async
+                src = 'data:image/svg+xml,' + encodeURIComponent(
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="150">' +
+                    '<rect fill="#f0f0f0" width="200" height="150"/>' +
+                    '<text x="100" y="75" text-anchor="middle" fill="#888">Loading...</text></svg>'
+                );
+            } else if (imageData.file_path) {
+                src = imageData.file_path;
+            } else {
+                console.warn('Image data has no renderable source');
+                return null;
+            }
+
+            var imageId = imageData.id || generateImageId();
+
+            var options = {
+                caption: imageData.caption || '',
+                altText: imageData.alt_text || '',
+                sourceTool: imageData.source_tool || ''
+            };
+
+            var imageContainer = document.createElement('div');
+            imageContainer.className = 'message-image-container';
+            imageContainer.innerHTML = createImageHTML(imageId, src, options);
+
+            // Store original image data for potential lazy loading
+            if (imageData.id) {
+                imageContainer.dataset.imageStoreId = imageData.id;
+            }
+
+            // Insert at specified position or append
+            if (insertBefore) {
+                container.insertBefore(imageContainer, insertBefore);
+            } else {
+                container.appendChild(imageContainer);
+            }
+
+            // Trigger lazy load if needed
+            if (imageData.id && !imageData.data) {
+                lazyLoadImage(imageContainer, imageData.id);
+            }
+
+            return imageContainer;
+        } catch (e) {
+            console.error('Error rendering image:', e);
+            return null;
+        }
+    }
+
+    /**
+     * Lazy load an image from Python's ImageStore
+     * @param {HTMLElement} container - Image container element
+     * @param {string} imageStoreId - ID in Python's ImageStore
+     */
+    function lazyLoadImage(container, imageStoreId) {
+        if (!container || !imageStoreId) return;
+
+        // Check if Bridge supports image retrieval
+        if (typeof Bridge === 'undefined' || !Bridge.getImageById) {
+            console.warn('Bridge.getImageById not available for lazy loading');
+            return;
+        }
+
+        Bridge.getImageById(imageStoreId, function(imageData) {
+            if (!imageData || !imageData.data) {
+                console.warn('Failed to load image:', imageStoreId);
+                return;
+            }
+
+            var img = container.querySelector('img');
+            if (img) {
+                var src = 'data:' + (imageData.media_type || 'image/png') + ';base64,' + imageData.data;
+                img.src = src;
+            }
+        });
     }
 
     /**
@@ -459,30 +666,7 @@ var Messages = (function() {
 
         if (!contentDiv) return;
 
-        var mediaType = imageData.media_type || 'image/png';
-        var base64Data = imageData.data || '';
-        var src = 'data:' + mediaType + ';base64,' + base64Data;
-
-        var imageId = 'img-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);
-
-        // Pass metadata to createImageHTML
-        var options = {
-            caption: imageData.caption || '',
-            altText: imageData.alt_text || '',
-            sourceTool: imageData.source_tool || ''
-        };
-
-        var imageContainer = document.createElement('div');
-        imageContainer.className = 'message-image-container';
-        imageContainer.innerHTML = createImageHTML(imageId, src, options);
-
-        // Insert before text div
-        if (textDiv) {
-            contentDiv.insertBefore(imageContainer, textDiv);
-        } else {
-            contentDiv.appendChild(imageContainer);
-        }
-
+        renderImageToContainer(imageData, contentDiv, textDiv);
         scrollToBottom();
     }
 
@@ -652,54 +836,59 @@ var Messages = (function() {
         }
 
         for (var i = 0; i < messages.length; i++) {
-            var msg = messages[i];
-            if (msg.role === 'user') {
-                addUserMessage(msg.content);
-            } else if (msg.role === 'assistant') {
-                addAssistantMessage(msg.content);
+            try {
+                var msg = messages[i];
+                if (msg.role === 'user') {
+                    addUserMessage(msg.content);
+                } else if (msg.role === 'assistant') {
+                    addAssistantMessage(msg.content);
 
-                // Render images if present
-                if (msg.images && msg.images.length > 0) {
-                    for (var j = 0; j < msg.images.length; j++) {
-                        renderImage(msg.images[j]);
-                    }
-                }
-
-                // Render question groups (from Python)
-                var qg = msg.questionGroups;
-                if (qg && typeof Options !== 'undefined') {
-                    // Handle both array and single object (MATLAB 1x1 struct becomes object)
-                    var qgArray;
-                    if (Array.isArray(qg)) {
-                        qgArray = qg;
-                    } else if (typeof qg === 'object' && qg !== null && qg.questionId) {
-                        // Single question group came as object, wrap in array
-                        qgArray = [qg];
-                    } else if (typeof qg === 'object' && qg !== null) {
-                        // Might be object with numeric keys from cell array serialization
-                        qgArray = Object.values(qg);
-                    } else {
-                        qgArray = [];
-                    }
-
-                    for (var k = 0; k < qgArray.length; k++) {
-                        var qgItem = qgArray[k];
-                        if (qgItem && qgItem.questionId) {
-                            Options.renderQuestionGroup(qgItem, qgItem.selectedId);
+                    // Render images if present (uses unified renderer)
+                    if (msg.images && msg.images.length > 0) {
+                        for (var j = 0; j < msg.images.length; j++) {
+                            renderImage(msg.images[j]);
                         }
                     }
-                }
 
-                // Legacy support: Restore inline options if present (old format)
-                // This handles messages created before the Python storage migration
-                if (msg.inlineOptions && typeof Options !== 'undefined') {
-                    Options.appendOptions(msg.inlineOptions, msg.inlineOptions.selectedOptionId);
-                }
+                    // Render question groups (from Python)
+                    var qg = msg.questionGroups;
+                    if (qg && typeof Options !== 'undefined') {
+                        // Handle both array and single object (MATLAB 1x1 struct becomes object)
+                        var qgArray;
+                        if (Array.isArray(qg)) {
+                            qgArray = qg;
+                        } else if (typeof qg === 'object' && qg !== null && qg.questionId) {
+                            // Single question group came as object, wrap in array
+                            qgArray = [qg];
+                        } else if (typeof qg === 'object' && qg !== null) {
+                            // Might be object with numeric keys from cell array serialization
+                            qgArray = Object.values(qg);
+                        } else {
+                            qgArray = [];
+                        }
 
-                // Legacy support: Restore doom loop options if present
-                if (msg.doomLoopOptions && typeof Options !== 'undefined') {
-                    Options.appendDoomLoopOptions(msg.doomLoopOptions, msg.doomLoopOptions.selectedOptionId);
+                        for (var k = 0; k < qgArray.length; k++) {
+                            var qgItem = qgArray[k];
+                            if (qgItem && qgItem.questionId) {
+                                Options.renderQuestionGroup(qgItem, qgItem.selectedId);
+                            }
+                        }
+                    }
+
+                    // Legacy support: Restore inline options if present (old format)
+                    // This handles messages created before the Python storage migration
+                    if (msg.inlineOptions && typeof Options !== 'undefined') {
+                        Options.appendOptions(msg.inlineOptions, msg.inlineOptions.selectedOptionId);
+                    }
+
+                    // Legacy support: Restore doom loop options if present
+                    if (msg.doomLoopOptions && typeof Options !== 'undefined') {
+                        Options.appendDoomLoopOptions(msg.doomLoopOptions, msg.doomLoopOptions.selectedOptionId);
+                    }
                 }
+            } catch (e) {
+                console.error('Error rebuilding message ' + i + ':', e);
+                // Continue with next message rather than failing entirely
             }
         }
 
@@ -720,7 +909,7 @@ var Messages = (function() {
     }
 
     /**
-     * Render an image in the message history
+     * Render an image in the message history (uses unified renderer)
      * @param {Object} imageData - Image data with media_type, data/file_path, caption, alt_text, source_tool
      */
     function renderImage(imageData) {
@@ -729,33 +918,7 @@ var Messages = (function() {
         var lastMessage = historyEl.querySelector('.message.assistant:last-child .message-content');
         if (!lastMessage) return;
 
-        var mediaType = imageData.media_type || 'image/png';
-        var src;
-
-        if (imageData.data) {
-            // Base64 encoded data
-            src = 'data:' + mediaType + ';base64,' + imageData.data;
-        } else if (imageData.file_path) {
-            // File path (would need to be served)
-            src = imageData.file_path;
-        } else {
-            return;
-        }
-
-        var imageId = 'img-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);
-
-        // Pass metadata to createImageHTML for caption/styling support
-        var options = {
-            caption: imageData.caption || '',
-            altText: imageData.alt_text || '',
-            sourceTool: imageData.source_tool || ''
-        };
-
-        var imageContainer = document.createElement('div');
-        imageContainer.className = 'message-image-container';
-        imageContainer.innerHTML = createImageHTML(imageId, src, options);
-
-        lastMessage.appendChild(imageContainer);
+        renderImageToContainer(imageData, lastMessage);
     }
 
     /**

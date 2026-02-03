@@ -355,6 +355,10 @@ classdef ChatUIController < handle
                     case 'jsLogs'
                         obj.handleJSLogs(eventData);
 
+                    % Lazy image loading from ImageStore
+                    case 'getImageById'
+                        obj.handleGetImageById(eventData);
+
                     otherwise
                         warning('ChatUIController:UnknownEvent', ...
                             'Unknown JS event: %s', eventName);
@@ -1074,6 +1078,64 @@ classdef ChatUIController < handle
                         obj.Logger.writeRawEntry(entry);
                     end
                 end
+            end
+        end
+
+        function handleGetImageById(obj, eventData)
+            %HANDLEGETIMAGEBYID Retrieve image from Python's ImageStore
+            %
+            %   Called when JavaScript requests an image by ID for lazy loading.
+            %   Calls Python's bridge.get_image_by_id() and sends response back to JS.
+
+            if ~isfield(eventData, 'imageId') || isempty(eventData.imageId)
+                obj.Logger.warn('ChatUIController', 'get_image_missing_id', struct());
+                return;
+            end
+
+            imageId = char(eventData.imageId);
+
+            try
+                % Get image data from Python's ImageStore
+                if ~isempty(obj.PythonBridge)
+                    imageData = obj.PythonBridge.get_image_by_id(imageId);
+
+                    if ~isempty(imageData) && isstruct(imageData)
+                        % Send image data back to JavaScript
+                        obj.sendToJS('imageDataResponse', struct(...
+                            'imageId', imageId, ...
+                            'success', true, ...
+                            'data', char(imageData.data), ...
+                            'media_type', char(imageData.media_type), ...
+                            'caption', char(imageData.caption), ...
+                            'alt_text', char(imageData.alt_text)));
+
+                        obj.Logger.debug('ChatUIController', 'image_retrieved', struct(...
+                            'imageId', imageId));
+                    else
+                        % Image not found
+                        obj.sendToJS('imageDataResponse', struct(...
+                            'imageId', imageId, ...
+                            'success', false, ...
+                            'error', 'Image not found'));
+
+                        obj.Logger.warn('ChatUIController', 'image_not_found', struct(...
+                            'imageId', imageId));
+                    end
+                else
+                    obj.sendToJS('imageDataResponse', struct(...
+                        'imageId', imageId, ...
+                        'success', false, ...
+                        'error', 'Python bridge not available'));
+                end
+            catch ME
+                obj.Logger.error('ChatUIController', 'get_image_error', struct(...
+                    'imageId', imageId, ...
+                    'error', ME.message));
+
+                obj.sendToJS('imageDataResponse', struct(...
+                    'imageId', imageId, ...
+                    'success', false, ...
+                    'error', ME.message));
             end
         end
 

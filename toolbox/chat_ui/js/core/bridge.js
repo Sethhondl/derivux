@@ -58,7 +58,10 @@ var Bridge = (function() {
         // Intervention/options events
         'executionIntentPrompt': 'intervention:prompt',
         'showInlineOptions': 'options:inline',
-        'showDoomLoopOptions': 'options:doomloop'
+        'showDoomLoopOptions': 'options:doomloop',
+
+        // Image events
+        'imageDataResponse': 'image:data'
     };
 
     // All outbound event names (for documentation)
@@ -91,8 +94,12 @@ var Bridge = (function() {
         'setBypassMode',
         'optionSelected',
         'doomLoopAction',
-        'dismissIntervention'
+        'dismissIntervention',
+        'getImageById'
     ];
+
+    // Pending image callbacks (for async image loading)
+    var _pendingImageCallbacks = {};
 
     /**
      * Initialize the bridge with MATLAB component
@@ -114,6 +121,10 @@ var Bridge = (function() {
         }
 
         initialized = true;
+
+        // Subscribe to image responses after event listeners are set up
+        subscribeToImageResponses();
+
         console.log('Bridge: Initialized with ' + Object.keys(INBOUND_EVENTS).length + ' event mappings');
     }
 
@@ -360,6 +371,54 @@ var Bridge = (function() {
         });
     }
 
+    /**
+     * Request image data from Python's ImageStore
+     * @param {string} imageId - Image ID in the store
+     * @param {Function} callback - Callback with image data or null
+     */
+    function getImageById(imageId, callback) {
+        if (!imageId || typeof callback !== 'function') {
+            if (callback) callback(null);
+            return;
+        }
+
+        // Store callback for async response
+        _pendingImageCallbacks[imageId] = callback;
+
+        // Set timeout to clean up if no response
+        setTimeout(function() {
+            if (_pendingImageCallbacks[imageId]) {
+                console.warn('Image load timeout:', imageId);
+                _pendingImageCallbacks[imageId](null);
+                delete _pendingImageCallbacks[imageId];
+            }
+        }, 10000);  // 10 second timeout
+
+        send('getImageById', { imageId: imageId });
+    }
+
+    /**
+     * Handle image data response from MATLAB/Python
+     * Called via EventBus when imageDataResponse event arrives
+     */
+    function handleImageDataResponse(data) {
+        if (!data || !data.imageId) return;
+
+        var callback = _pendingImageCallbacks[data.imageId];
+        if (callback) {
+            delete _pendingImageCallbacks[data.imageId];
+            callback(data.success ? data : null);
+        }
+    }
+
+    // Subscribe to image data responses
+    // This is called after EventBus is available
+    function subscribeToImageResponses() {
+        if (typeof EventBus !== 'undefined') {
+            EventBus.on('image:data', handleImageDataResponse);
+        }
+    }
+
     // Public API
     return {
         init: init,
@@ -378,7 +437,8 @@ var Bridge = (function() {
         interrupt: interrupt,
         finalizeStream: finalizeStream,
         selectOption: selectOption,
-        doomLoopAction: doomLoopAction
+        doomLoopAction: doomLoopAction,
+        getImageById: getImageById
     };
 })();
 
