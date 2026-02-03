@@ -28,7 +28,157 @@ var Messages = (function() {
         EventBus.on('message:error', handleShowError);
         EventBus.on('message:image', handleShowImage);
 
+        // Initialize image click handlers via event delegation
+        initImageClickHandlers();
+
         console.log('Messages: Initialized');
+    }
+
+    /**
+     * Initialize click handlers for image expand/download via event delegation
+     */
+    function initImageClickHandlers() {
+        if (!historyEl) return;
+
+        historyEl.addEventListener('click', function(e) {
+            var target = e.target.closest('[data-action]');
+            if (!target) return;
+
+            var action = target.dataset.action;
+            var imageId = target.dataset.imageId;
+
+            if (action === 'expand-image' && imageId) {
+                e.preventDefault();
+                expandImage(imageId);
+            } else if (action === 'download-image' && imageId) {
+                e.preventDefault();
+                downloadImage(imageId);
+            }
+        });
+
+        // Close modal on Escape key
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') {
+                closeImageModal();
+            }
+        });
+    }
+
+    /**
+     * Expand image in a modal overlay
+     * @param {string} imageId - ID of the image to expand
+     */
+    function expandImage(imageId) {
+        var img = document.getElementById(imageId);
+        if (!img) return;
+
+        // Get caption from parent figure if present
+        var figure = img.closest('.message-figure');
+        var caption = '';
+        if (figure) {
+            var figcaption = figure.querySelector('.image-caption');
+            if (figcaption) {
+                caption = figcaption.textContent;
+            }
+        }
+
+        // Create modal
+        var modal = document.createElement('div');
+        modal.className = 'image-modal';
+        modal.id = 'image-modal';
+
+        var modalContent = document.createElement('div');
+        modalContent.className = 'image-modal-content';
+
+        var modalImg = document.createElement('img');
+        modalImg.src = img.src;
+        modalImg.alt = img.alt;
+
+        modalContent.appendChild(modalImg);
+
+        // Add caption if present
+        if (caption) {
+            var captionDiv = document.createElement('div');
+            captionDiv.className = 'image-modal-caption';
+            captionDiv.textContent = caption;
+            modalContent.appendChild(captionDiv);
+        }
+
+        // Add action buttons
+        var actions = document.createElement('div');
+        actions.className = 'image-modal-actions';
+        actions.innerHTML =
+            '<button class="modal-btn" data-action="download-modal" data-image-id="' + imageId + '">' +
+            '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
+            '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>' +
+            'Download</button>' +
+            '<button class="modal-btn" data-action="close-modal">Close</button>';
+
+        modalContent.appendChild(actions);
+        modal.appendChild(modalContent);
+
+        // Close on background click
+        modal.addEventListener('click', function(e) {
+            if (e.target === modal) {
+                closeImageModal();
+            }
+        });
+
+        // Handle modal button clicks
+        actions.addEventListener('click', function(e) {
+            var btn = e.target.closest('[data-action]');
+            if (!btn) return;
+
+            if (btn.dataset.action === 'close-modal') {
+                closeImageModal();
+            } else if (btn.dataset.action === 'download-modal') {
+                downloadImage(btn.dataset.imageId);
+            }
+        });
+
+        document.body.appendChild(modal);
+    }
+
+    /**
+     * Close the image modal if open
+     */
+    function closeImageModal() {
+        var modal = document.getElementById('image-modal');
+        if (modal) {
+            modal.remove();
+        }
+    }
+
+    /**
+     * Download an image
+     * @param {string} imageId - ID of the image to download
+     */
+    function downloadImage(imageId) {
+        var img = document.getElementById(imageId);
+        if (!img) return;
+
+        // Get caption for filename
+        var figure = img.closest('.message-figure');
+        var filename = 'figure';
+        if (figure) {
+            var figcaption = figure.querySelector('.image-caption');
+            if (figcaption && figcaption.textContent) {
+                // Sanitize caption for filename
+                filename = figcaption.textContent
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, '_')
+                    .replace(/^_|_$/g, '')
+                    .substring(0, 50);
+            }
+        }
+
+        // Create download link
+        var link = document.createElement('a');
+        link.href = img.src;
+        link.download = filename + '.png';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
     }
 
     /**
@@ -301,7 +451,7 @@ var Messages = (function() {
 
     /**
      * Append image to streaming message
-     * @param {Object} imageData - Image data with type, media_type, data
+     * @param {Object} imageData - Image data with type, media_type, data, caption, alt_text, source_tool
      */
     function appendImageToStreaming(imageData) {
         var contentDiv = document.getElementById('streaming-content');
@@ -315,9 +465,16 @@ var Messages = (function() {
 
         var imageId = 'img-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);
 
+        // Pass metadata to createImageHTML
+        var options = {
+            caption: imageData.caption || '',
+            altText: imageData.alt_text || '',
+            sourceTool: imageData.source_tool || ''
+        };
+
         var imageContainer = document.createElement('div');
         imageContainer.className = 'message-image-container';
-        imageContainer.innerHTML = createImageHTML(imageId, src);
+        imageContainer.innerHTML = createImageHTML(imageId, src, options);
 
         // Insert before text div
         if (textDiv) {
@@ -330,15 +487,33 @@ var Messages = (function() {
     }
 
     /**
-     * Create HTML for an image with actions
+     * Create HTML for an image with actions and optional figure/caption
      * @param {string} imageId - Unique image ID
      * @param {string} src - Image source URL
+     * @param {Object} [options] - Optional metadata
+     * @param {string} [options.caption] - Figure caption text
+     * @param {string} [options.altText] - Alt text for accessibility
+     * @param {string} [options.sourceTool] - Source tool ('matlab_execute' or 'simulink_capture')
      * @returns {string} HTML string
      */
-    function createImageHTML(imageId, src) {
-        return '<div class="image-wrapper">' +
+    function createImageHTML(imageId, src, options) {
+        options = options || {};
+        var altText = options.altText || 'MATLAB Plot';
+        var caption = options.caption || '';
+        var sourceTool = options.sourceTool || '';
+
+        // Determine figure class based on source tool
+        var figureClass = 'message-figure';
+        if (sourceTool === 'matlab_execute') {
+            figureClass += ' matlab-image';
+        } else if (sourceTool === 'simulink_capture') {
+            figureClass += ' simulink-image';
+        }
+
+        // Build image HTML
+        var imageHtml = '<div class="image-wrapper">' +
             '<img id="' + imageId + '" class="message-image" src="' + src + '" ' +
-            'alt="MATLAB Plot" data-action="expand-image" data-image-id="' + imageId + '" />' +
+            'alt="' + altText.replace(/"/g, '&quot;') + '" data-action="expand-image" data-image-id="' + imageId + '" />' +
             '<div class="image-actions">' +
             '<button class="image-btn" data-action="expand-image" data-image-id="' + imageId + '" title="Expand">' +
             '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
@@ -347,6 +522,28 @@ var Messages = (function() {
             '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
             '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></button>' +
             '</div></div>';
+
+        // If caption is present, wrap in figure element with figcaption
+        if (caption) {
+            return '<figure class="' + figureClass + '">' +
+                imageHtml +
+                '<figcaption class="image-caption">' + escapeHtml(caption) + '</figcaption>' +
+                '</figure>';
+        }
+
+        // No caption - return image with figure wrapper for consistent styling
+        return '<figure class="' + figureClass + '">' + imageHtml + '</figure>';
+    }
+
+    /**
+     * Escape HTML special characters
+     * @param {string} text - Text to escape
+     * @returns {string} Escaped text
+     */
+    function escapeHtml(text) {
+        var div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
     }
 
     /**
@@ -524,7 +721,7 @@ var Messages = (function() {
 
     /**
      * Render an image in the message history
-     * @param {Object} imageData - Image data with media_type and data or file_path
+     * @param {Object} imageData - Image data with media_type, data/file_path, caption, alt_text, source_tool
      */
     function renderImage(imageData) {
         if (!historyEl) return;
@@ -547,9 +744,16 @@ var Messages = (function() {
 
         var imageId = 'img-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);
 
+        // Pass metadata to createImageHTML for caption/styling support
+        var options = {
+            caption: imageData.caption || '',
+            altText: imageData.alt_text || '',
+            sourceTool: imageData.source_tool || ''
+        };
+
         var imageContainer = document.createElement('div');
         imageContainer.className = 'message-image-container';
-        imageContainer.innerHTML = createImageHTML(imageId, src);
+        imageContainer.innerHTML = createImageHTML(imageId, src, options);
 
         lastMessage.appendChild(imageContainer);
     }

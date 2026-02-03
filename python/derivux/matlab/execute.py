@@ -116,16 +116,24 @@ class MatlabExecuteTool(Tool):
                     "text": f"Output:\n```\n{result.output.strip()}\n```"
                 })
 
-            # Add figures
-            for fig in result.figures:
-                content.append({
+            # Add figures (use raw_figures for base64 data, includes image IDs)
+            for fig in result.raw_figures:
+                image_content = {
                     "type": "image",
                     "source": {
                         "type": "base64",
                         "media_type": fig.get("media_type", "image/png"),
                         "data": fig.get("data", "")
                     }
-                })
+                }
+                # Include image ID for future retrieval via ImageStore
+                if "id" in fig:
+                    image_content["id"] = fig["id"]
+                if fig.get("caption"):
+                    image_content["caption"] = fig["caption"]
+                if fig.get("alt_text"):
+                    image_content["alt_text"] = fig["alt_text"]
+                content.append(image_content)
 
             # If no content, indicate success
             if not content:

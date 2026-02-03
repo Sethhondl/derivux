@@ -3,6 +3,11 @@
 This client spawns a separate Python process that can connect to MATLAB's
 shared engine without deadlocking.
 
+The worker sends structured JSON logs via stderr in the format:
+    LOG:{"level":"info","component":"Worker","event":"connected","data":{...}}
+
+These are parsed and routed to the main Derivux logging system.
+
 Usage:
     client = SubprocessEngineClient()
     await client.start()
@@ -12,32 +17,48 @@ Usage:
 """
 
 import asyncio
+import base64
 import json
 import os
 import sys
 import uuid
 from typing import Any, Dict, List, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 
+from ..media import get_image_store, ImageRef
+from ..logger import get_logger
+
+# Standard Python logger for fallback
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class ExecutionResult:
-    """Result from MATLAB code execution."""
+    """Result from MATLAB code execution.
+
+    Contains the execution output and any captured figures as ImageRefs.
+    The actual image data is stored in the global ImageStore and can be
+    retrieved using the ImageRef IDs.
+    """
     success: bool
     output: str = ""
     error: str = ""
-    figures: List[Dict[str, Any]] = None
+    figures: List[ImageRef] = field(default_factory=list)
 
-    def __post_init__(self):
-        if self.figures is None:
-            self.figures = []
+    # Legacy: also provide raw figure data for backward compatibility
+    raw_figures: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class SubprocessEngineClient:
-    """Client for communicating with the MATLAB engine worker subprocess."""
+    """Client for communicating with the MATLAB engine worker subprocess.
+
+    Handles:
+    - Starting/stopping the worker subprocess
+    - Sending commands and receiving responses via stdin/stdout
+    - Parsing structured logs from stderr
+    - Storing captured images in ImageStore
+    """
 
     def __init__(self, python_path: Optional[str] = None):
         """Initialize the client.
@@ -54,18 +75,15 @@ class SubprocessEngineClient:
         self._pending_requests: Dict[str, asyncio.Future] = {}
         self._reader_task: Optional[asyncio.Task] = None
         self._stderr_task: Optional[asyncio.Task] = None
+        self._logger = get_logger()
 
     @property
     def is_running(self) -> bool:
         """Check if the worker process is running."""
         if self._process is None:
             return False
-        # Poll to update returncode (handles external kills)
         try:
-            # For asyncio.subprocess.Process, we check returncode directly
-            # returncode is set to None while running, and to exit code when done
             if self._process.returncode is not None:
-                # Process has exited - clean up stale state
                 self._connected = False
                 self._session_name = None
                 return False
@@ -76,7 +94,6 @@ class SubprocessEngineClient:
     @property
     def is_connected(self) -> bool:
         """Check if connected to MATLAB."""
-        # Can't be connected if process isn't running
         if not self.is_running:
             self._connected = False
             self._session_name = None
@@ -94,14 +111,15 @@ class SubprocessEngineClient:
             True if started successfully
         """
         if self.is_running:
-            logger.warning("Worker already running")
+            self._logger.warn("SubprocessClient", "already_running", {})
             return True
 
-        # Get path to worker script
         worker_path = os.path.join(os.path.dirname(__file__), "worker.py")
 
         if not os.path.exists(worker_path):
-            logger.error(f"Worker script not found: {worker_path}")
+            self._logger.error("SubprocessClient", "worker_not_found", {
+                "path": worker_path
+            })
             return False
 
         try:
@@ -113,17 +131,18 @@ class SubprocessEngineClient:
                 stderr=asyncio.subprocess.PIPE,
             )
 
-            # Start reader task to handle responses
             self._reader_task = asyncio.create_task(self._read_responses())
-
-            # Start stderr reader to capture worker errors
             self._stderr_task = asyncio.create_task(self._read_stderr())
 
-            logger.info(f"Engine worker started (PID: {self._process.pid})")
+            self._logger.info("SubprocessClient", "worker_started", {
+                "pid": self._process.pid
+            })
             return True
 
         except Exception as e:
-            logger.error(f"Failed to start engine worker: {e}")
+            self._logger.error("SubprocessClient", "start_failed", {
+                "error": str(e)
+            })
             return False
 
     async def stop(self) -> None:
@@ -132,13 +151,11 @@ class SubprocessEngineClient:
             return
 
         try:
-            # Send quit command
             await self._send_command({"type": "quit", "request_id": "quit"})
             await asyncio.sleep(0.1)
         except Exception:
             pass
 
-        # Cancel reader tasks
         for task in [self._reader_task, self._stderr_task]:
             if task:
                 task.cancel()
@@ -147,7 +164,6 @@ class SubprocessEngineClient:
                 except asyncio.CancelledError:
                     pass
 
-        # Terminate process
         if self._process:
             try:
                 self._process.terminate()
@@ -160,7 +176,7 @@ class SubprocessEngineClient:
         self._process = None
         self._connected = False
         self._session_name = None
-        logger.info("Engine worker stopped")
+        self._logger.info("SubprocessClient", "worker_stopped", {})
 
     async def connect(self, session_name: Optional[str] = None) -> bool:
         """Connect to a MATLAB shared session.
@@ -184,11 +200,15 @@ class SubprocessEngineClient:
         if response and response.get("success"):
             self._connected = True
             self._session_name = response.get("session_name")
-            logger.info(f"Connected to MATLAB session: {self._session_name}")
+            self._logger.info("SubprocessClient", "connected", {
+                "session": self._session_name
+            })
             return True
         else:
             error = response.get("error", "Unknown error") if response else "No response"
-            logger.error(f"Failed to connect: {error}")
+            self._logger.error("SubprocessClient", "connect_failed", {
+                "error": error
+            })
             return False
 
     async def execute(
@@ -199,18 +219,18 @@ class SubprocessEngineClient:
     ) -> ExecutionResult:
         """Execute MATLAB code.
 
+        Figures are captured, stored in ImageStore, and returned as ImageRefs.
+        This allows efficient handling without passing large base64 strings.
+
         Args:
             code: MATLAB code to execute
             capture_figures: Whether to capture figure images
             timeout: Execution timeout in seconds
 
         Returns:
-            ExecutionResult with output and any figures
+            ExecutionResult with output and figure references
         """
-        logger.debug("SubprocessClient.execute: code_length=%d, timeout=%.1f", len(code), timeout)
-
         if not self._connected:
-            logger.warning("SubprocessClient.execute: not connected to MATLAB")
             return ExecutionResult(
                 success=False,
                 error="Not connected to MATLAB"
@@ -228,50 +248,79 @@ class SubprocessEngineClient:
                 error="No response from worker"
             )
 
-        # Process figures: read file paths and convert to base64 data
-        figures = response.get("figures", [])
-        processed_figures = []
-        for fig in figures:
-            if "file_path" in fig:
-                # Worker passed a file path to avoid JSON buffer overflow
-                file_path = fig["file_path"]
-                try:
-                    import base64
+        # Process figures: read from file, store in ImageStore, return refs
+        raw_figures = response.get("figures", [])
+        image_refs: List[ImageRef] = []
+        legacy_figures: List[Dict[str, Any]] = []
+
+        store = get_image_store()
+
+        for fig in raw_figures:
+            try:
+                if "file_path" in fig:
+                    file_path = fig["file_path"]
                     with open(file_path, "rb") as f:
-                        img_data = base64.b64encode(f.read()).decode("utf-8")
-                    # Replace file_path with data
-                    processed_fig = {k: v for k, v in fig.items() if k != "file_path"}
-                    processed_fig["data"] = img_data
-                    processed_figures.append(processed_fig)
+                        img_bytes = f.read()
+
                     # Clean up temp file
                     try:
-                        import os
                         os.unlink(file_path)
                     except Exception:
                         pass
-                except Exception as e:
-                    logger.warning("Failed to read figure file %s: %s", file_path, e)
-            else:
-                # Already has data embedded (legacy format)
-                processed_figures.append(fig)
+
+                    # Store in ImageStore and get ref
+                    ref = store.store(
+                        data=img_bytes,
+                        media_type=fig.get("media_type", "image/png"),
+                        caption=fig.get("caption", ""),
+                        alt_text=fig.get("alt_text", ""),
+                        source_tool=fig.get("source_tool", "matlab_execute")
+                    )
+                    image_refs.append(ref)
+
+                    # Also provide legacy format with base64 data
+                    legacy_fig = {k: v for k, v in fig.items() if k != "file_path"}
+                    legacy_fig["data"] = base64.b64encode(img_bytes).decode("utf-8")
+                    legacy_fig["id"] = ref.id  # Include ID for new flow
+                    legacy_figures.append(legacy_fig)
+
+                elif "data" in fig:
+                    # Already has base64 data (legacy format)
+                    img_bytes = base64.b64decode(fig["data"])
+                    ref = store.store(
+                        data=img_bytes,
+                        media_type=fig.get("media_type", "image/png"),
+                        caption=fig.get("caption", ""),
+                        alt_text=fig.get("alt_text", ""),
+                        source_tool=fig.get("source_tool", "matlab_execute")
+                    )
+                    image_refs.append(ref)
+
+                    legacy_fig = dict(fig)
+                    legacy_fig["id"] = ref.id
+                    legacy_figures.append(legacy_fig)
+
+            except Exception as e:
+                self._logger.warn("SubprocessClient", "figure_process_failed", {
+                    "error": str(e)
+                })
+
+        self._logger.debug("SubprocessClient", "execute_complete", {
+            "success": response.get("success"),
+            "output_length": len(response.get("output", "")),
+            "figures": len(image_refs)
+        })
 
         return ExecutionResult(
             success=response.get("success", False),
             output=response.get("output", ""),
             error=response.get("error", ""),
-            figures=processed_figures
+            figures=image_refs,
+            raw_figures=legacy_figures
         )
 
     async def eval(self, expression: str, timeout: float = 30.0) -> Any:
-        """Evaluate a MATLAB expression and return the result.
-
-        Args:
-            expression: MATLAB expression to evaluate
-            timeout: Evaluation timeout in seconds
-
-        Returns:
-            The result of the expression
-        """
+        """Evaluate a MATLAB expression and return the result."""
         if not self._connected:
             raise RuntimeError("Not connected to MATLAB")
 
@@ -289,11 +338,7 @@ class SubprocessEngineClient:
         return response.get("result")
 
     async def whos(self, timeout: float = 10.0) -> str:
-        """Get workspace variable information.
-
-        Returns:
-            Output of MATLAB's 'whos' command
-        """
+        """Get workspace variable information."""
         if not self._connected:
             return "Not connected to MATLAB"
 
@@ -303,15 +348,10 @@ class SubprocessEngineClient:
 
         if response and response.get("success"):
             return response.get("output", "")
-        else:
-            return response.get("error", "Failed to get workspace info") if response else "No response"
+        return response.get("error", "Failed") if response else "No response"
 
     async def ping(self) -> bool:
-        """Check if worker is responsive.
-
-        Returns:
-            True if worker responds
-        """
+        """Check if worker is responsive."""
         if not self.is_running:
             return False
 
@@ -335,19 +375,10 @@ class SubprocessEngineClient:
         command: dict,
         timeout: float = 30.0
     ) -> Optional[dict]:
-        """Send a command and wait for response.
-
-        Args:
-            command: Command dict to send
-            timeout: Response timeout in seconds
-
-        Returns:
-            Response dict or None on timeout
-        """
+        """Send a command and wait for response."""
         request_id = str(uuid.uuid4())[:8]
         command["request_id"] = request_id
 
-        # Create future for this request
         future: asyncio.Future = asyncio.get_event_loop().create_future()
         self._pending_requests[request_id] = future
 
@@ -355,14 +386,18 @@ class SubprocessEngineClient:
             async with self._lock:
                 await self._send_command(command)
 
-            # Wait for response
             return await asyncio.wait_for(future, timeout=timeout)
 
         except asyncio.TimeoutError:
-            logger.warning("Request %s timed out after %.1fs", request_id, timeout)
+            self._logger.warn("SubprocessClient", "request_timeout", {
+                "request_id": request_id,
+                "timeout": timeout
+            })
             return None
         except Exception as e:
-            logger.exception("_send_request error: %s", e)
+            self._logger.error("SubprocessClient", "request_error", {
+                "error": str(e)
+            })
             return None
         finally:
             self._pending_requests.pop(request_id, None)
@@ -376,7 +411,6 @@ class SubprocessEngineClient:
             while True:
                 line = await self._process.stdout.readline()
                 if not line:
-                    logger.debug("Worker stdout closed")
                     break
 
                 line = line.decode().strip()
@@ -393,15 +427,23 @@ class SubprocessEngineClient:
                             future.set_result(response)
 
                 except json.JSONDecodeError as e:
-                    logger.warning("Invalid JSON from worker: %s", e)
+                    self._logger.warn("SubprocessClient", "invalid_json", {
+                        "error": str(e)
+                    })
 
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            logger.error("Error reading worker responses: %s", e)
+            self._logger.error("SubprocessClient", "reader_error", {
+                "error": str(e)
+            })
 
     async def _read_stderr(self) -> None:
-        """Background task to read stderr from worker (for debugging)."""
+        """Background task to read and route stderr from worker.
+
+        Parses structured JSON logs (LOG:{...}) and routes them to the
+        main Derivux logging system. Non-JSON lines are logged as warnings.
+        """
         if not self._process or not self._process.stderr:
             return
 
@@ -412,13 +454,52 @@ class SubprocessEngineClient:
                     break
 
                 line = line.decode().strip()
-                if line:
-                    logger.warning(f"Worker stderr: {line}")
+                if not line:
+                    continue
+
+                # Check for structured log format
+                if line.startswith("LOG:"):
+                    try:
+                        log_data = json.loads(line[4:])
+                        self._route_worker_log(log_data)
+                    except json.JSONDecodeError:
+                        # Malformed log, treat as plain message
+                        self._logger.debug("SubprocessClient", "worker_stderr", {
+                            "message": line
+                        })
+                else:
+                    # Plain stderr message (legacy format)
+                    self._logger.debug("SubprocessClient", "worker_stderr", {
+                        "message": line
+                    })
 
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            logger.error(f"Error reading worker stderr: {e}")
+            self._logger.error("SubprocessClient", "stderr_reader_error", {
+                "error": str(e)
+            })
+
+    def _route_worker_log(self, log_data: Dict[str, Any]) -> None:
+        """Route a structured log from the worker to the main logger.
+
+        Args:
+            log_data: Parsed log dict with level, component, event, data
+        """
+        level = log_data.get("level", "debug")
+        component = log_data.get("component", "Worker")
+        event = log_data.get("event", "unknown")
+        data = log_data.get("data", {})
+
+        # Map to logger methods
+        if level == "error":
+            self._logger.error(component, event, data)
+        elif level == "warn":
+            self._logger.warn(component, event, data)
+        elif level == "info":
+            self._logger.info(component, event, data)
+        else:
+            self._logger.debug(component, event, data)
 
 
 # Global client instance
@@ -434,33 +515,24 @@ def get_subprocess_client() -> SubprocessEngineClient:
 
 
 async def initialize_subprocess_engine(session_name: Optional[str] = None) -> bool:
-    """Initialize the subprocess engine client and connect to MATLAB.
-
-    Args:
-        session_name: Optional specific session to connect to
-
-    Returns:
-        True if connected successfully
-    """
+    """Initialize the subprocess engine client and connect to MATLAB."""
     client = get_subprocess_client()
+    logger = get_logger()
 
-    logger.info(f"Initializing subprocess engine (running={client.is_running}, connected={client.is_connected})")
+    logger.info("SubprocessClient", "initializing", {
+        "running": client.is_running,
+        "connected": client.is_connected
+    })
 
     if not client.is_running:
-        logger.info("Starting subprocess worker...")
         started = await client.start()
         if not started:
-            logger.error("Failed to start subprocess worker")
             return False
-        logger.info("Subprocess worker started successfully")
 
     if not client.is_connected:
-        logger.info(f"Connecting to MATLAB session: {session_name or 'auto-detect'}")
         connected = await client.connect(session_name)
         if not connected:
-            logger.error("Failed to connect to MATLAB session")
             return False
-        logger.info(f"Connected to MATLAB session: {client.session_name}")
 
     return True
 
@@ -474,23 +546,10 @@ async def shutdown_subprocess_engine() -> None:
 
 
 async def restart_subprocess_engine(session_name: Optional[str] = None) -> bool:
-    """Force restart the subprocess engine - kills existing and starts fresh.
+    """Force restart the subprocess engine."""
+    logger = get_logger()
+    logger.info("SubprocessClient", "restarting", {})
 
-    Use this when the subprocess gets stuck or stops responding.
-
-    Args:
-        session_name: Optional specific session to connect to
-
-    Returns:
-        True if restarted and connected successfully
-    """
-    logger.info("Force restarting subprocess engine...")
-
-    # Shutdown existing client (force kill if needed)
     await shutdown_subprocess_engine()
-
-    # Small delay to ensure clean state
     await asyncio.sleep(0.5)
-
-    # Initialize fresh
     return await initialize_subprocess_engine(session_name)

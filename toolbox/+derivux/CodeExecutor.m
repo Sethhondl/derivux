@@ -292,16 +292,18 @@ classdef CodeExecutor < handle
             %   4. Clean up the temp variable
 
             % Generate unique temp variable name to avoid collisions
-            tempVar = ['__derivux_code_' num2str(randi(1e9))];
+            % MATLAB variable names must start with a letter (not underscore)
+            tempVar = ['derivux_code_' num2str(randi(1e9))];
 
             try
                 % Assign the code string to temp variable in target workspace
                 % This avoids all string escaping issues
                 assignin(obj.ExecutionWorkspace, tempVar, code);
 
-                % Execute: get the content of the temp variable and eval it
-                % evalc captures output; evalin runs in target workspace
-                result = evalc(['evalin(''' obj.ExecutionWorkspace ''', ' tempVar ')']);
+                % Execute: eval the temp variable's content in target workspace
+                % eval() runs in 'base' where tempVar exists
+                evalExpr = sprintf('evalin(''%s'', ''eval(%s)'')', obj.ExecutionWorkspace, tempVar);
+                result = evalc(evalExpr);
 
                 % Clean up the temp variable
                 evalin(obj.ExecutionWorkspace, ['clear ' tempVar]);

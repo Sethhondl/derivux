@@ -561,11 +561,21 @@ class _McpToolAdapter:
             image_count = 0
             for block in result.content:
                 if isinstance(block, dict) and block.get('type') == 'image':
-                    # Push to queue with source structure expected by ChatUIController
-                    push_image({
+                    # Build image payload with source structure expected by ChatUIController
+                    # Also include image ID and metadata for future retrieval via ImageStore
+                    image_payload = {
                         "type": "image",
                         "source": block.get('source', {})
-                    })
+                    }
+                    # Include image ID for retrieval (from updated MatlabExecuteTool)
+                    if 'id' in block:
+                        image_payload['id'] = block['id']
+                    if 'caption' in block:
+                        image_payload['caption'] = block['caption']
+                    if 'alt_text' in block:
+                        image_payload['alt_text'] = block['alt_text']
+
+                    push_image(image_payload)
                     image_count += 1
 
             self._logger.debug("_McpToolAdapter", "execute_complete", {

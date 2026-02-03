@@ -1478,6 +1478,65 @@ class MatlabBridge:
             })
             return False
 
+    def get_image_by_id(self, image_id: str) -> Optional[Dict[str, Any]]:
+        """Get an image from the ImageStore by its ID.
+
+        This allows the frontend to retrieve images by ID instead of
+        always having base64 data embedded in messages. Useful for:
+        - Lazy loading images on tab switches
+        - Reducing message payload sizes
+        - Re-fetching images that may have been lost
+
+        Args:
+            image_id: The unique image ID from ImageStore
+
+        Returns:
+            Dict with base64 data and metadata, or None if not found
+        """
+        if not image_id:
+            return None
+
+        try:
+            from .media import get_image_store
+            store = get_image_store()
+
+            image = store.get(image_id)
+            if not image:
+                self._logger.debug("MatlabBridge", "image_not_found", {
+                    "image_id": image_id
+                })
+                return None
+
+            return {
+                "id": image.id,
+                "data": store.get_base64(image_id),
+                "media_type": image.media_type,
+                "caption": image.caption,
+                "alt_text": image.alt_text,
+                "source_tool": image.source_tool,
+            }
+
+        except Exception as e:
+            self._logger.warn("MatlabBridge", "get_image_error", {
+                "image_id": image_id,
+                "error": str(e)
+            })
+            return None
+
+    def get_image_store_stats(self) -> Dict[str, Any]:
+        """Get statistics about the ImageStore.
+
+        Useful for debugging and monitoring memory usage.
+
+        Returns:
+            Dict with count, total_bytes, oldest_age_seconds
+        """
+        try:
+            from .media import get_image_store
+            return get_image_store().stats()
+        except Exception:
+            return {"count": 0, "total_bytes": 0, "oldest_age_seconds": 0}
+
     def handle_option_selected(
         self,
         tab_id: str,
