@@ -108,12 +108,39 @@ class ContentBlock:
         return cls(type=ContentType.TEXT, data={"text": text})
 
     @classmethod
-    def image(cls, file_path: str, media_type: str, thumbnail_b64: Optional[str] = None) -> "ContentBlock":
-        """Create an image content block."""
-        data = {"file_path": file_path, "media_type": media_type}
+    def image(
+        cls,
+        file_path: str = "",
+        media_type: str = "image/png",
+        thumbnail_b64: Optional[str] = None,
+        data: Optional[str] = None,
+        caption: Optional[str] = None,
+        alt_text: Optional[str] = None,
+        source_tool: Optional[str] = None
+    ) -> "ContentBlock":
+        """Create an image content block.
+
+        Args:
+            file_path: Path to the image file
+            media_type: MIME type (e.g., 'image/png')
+            thumbnail_b64: Base64-encoded thumbnail for preview
+            data: Base64-encoded image data (alternative to file_path)
+            caption: Figure caption for display below the image
+            alt_text: Accessibility text for screen readers
+            source_tool: Origin tool ('matlab_execute' or 'simulink_capture')
+        """
+        img_data = {"file_path": file_path, "media_type": media_type}
         if thumbnail_b64:
-            data["thumbnail_b64"] = thumbnail_b64
-        return cls(type=ContentType.IMAGE, data=data)
+            img_data["thumbnail_b64"] = thumbnail_b64
+        if data:
+            img_data["data"] = data
+        if caption:
+            img_data["caption"] = caption
+        if alt_text:
+            img_data["alt_text"] = alt_text
+        if source_tool:
+            img_data["source_tool"] = source_tool
+        return cls(type=ContentType.IMAGE, data=img_data)
 
     @classmethod
     def code(cls, language: str, code: str, output: str = "", error: str = "") -> "ContentBlock":
@@ -357,6 +384,7 @@ class Session:
     current_stream_text: str = ""
     stream_chunk_count: int = 0
     pending_question_groups: List[Dict[str, Any]] = field(default_factory=list)
+    pending_images: List[Dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def create(cls, metadata: Optional[Dict[str, Any]] = None) -> "Session":
@@ -380,6 +408,7 @@ class Session:
         self.current_stream_text = ""
         self.stream_chunk_count = 0
         self.pending_question_groups = []
+        self.pending_images = []
 
     def append_stream_chunk(self, text: str) -> None:
         """Append a chunk to the current stream."""
@@ -399,6 +428,35 @@ class Session:
             "question": question,
             "header": header,
             "options": options  # Must be a list
+        })
+
+    def add_pending_image(
+        self,
+        data: str,
+        media_type: str = "image/png",
+        caption: str = "",
+        alt_text: str = "",
+        source_tool: str = ""
+    ) -> None:
+        """Add an image to be included when streaming finalizes.
+
+        Images are queued during streaming and attached to the final
+        assistant message when finalize_stream() is called. This ensures
+        they persist across tab switches and page refreshes.
+
+        Args:
+            data: Base64-encoded image data
+            media_type: MIME type (e.g., 'image/png')
+            caption: Figure caption for display below the image
+            alt_text: Accessibility text for screen readers
+            source_tool: Origin tool ('matlab_execute' or 'simulink_capture')
+        """
+        self.pending_images.append({
+            "data": data,
+            "media_type": media_type,
+            "caption": caption,
+            "alt_text": alt_text,
+            "source_tool": source_tool
         })
 
     def finalize_stream(self) -> Message:
@@ -429,11 +487,23 @@ class Session:
             )
             message.content.append(block)
 
+        # Add any pending images from streaming
+        for img in self.pending_images:
+            block = ContentBlock.image(
+                data=img.get("data", ""),
+                media_type=img.get("media_type", "image/png"),
+                caption=img.get("caption"),
+                alt_text=img.get("alt_text"),
+                source_tool=img.get("source_tool")
+            )
+            message.content.append(block)
+
         self.messages.append(message)
         self.is_streaming = False
         self.current_stream_text = ""
         self.stream_chunk_count = 0
         self.pending_question_groups = []
+        self.pending_images = []
         self.last_active_at = time.time()
         return message
 
@@ -443,6 +513,7 @@ class Session:
         self.current_stream_text = ""
         self.stream_chunk_count = 0
         self.pending_question_groups = []
+        self.pending_images = []
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for persistence."""
@@ -900,6 +971,62 @@ class SessionState:
             if tab.status == TabStatus.WORKING:
                 tab.status = TabStatus.READY
             return None
+
+    # =========================================================================
+    # Pending Images (for streaming persistence)
+    # =========================================================================
+
+    def add_pending_image(
+        self,
+        tab_id: str,
+        data: str,
+        media_type: str = "image/png",
+        caption: str = "",
+        alt_text: str = "",
+        source_tool: str = ""
+    ) -> bool:
+        """Add an image to the current streaming message for persistence.
+
+        Images sent to JavaScript during streaming are ephemeral. This method
+        queues them to be attached to the assistant message when streaming
+        finalizes, ensuring they persist across tab switches and page refreshes.
+
+        Args:
+            tab_id: Tab ID for the streaming session
+            data: Base64-encoded image data
+            media_type: MIME type (e.g., 'image/png')
+            caption: Figure caption for display below the image
+            alt_text: Accessibility text for screen readers
+            source_tool: Origin tool ('matlab_execute' or 'simulink_capture')
+
+        Returns:
+            True if image was queued, False if not streaming
+        """
+        session = self._get_session(tab_id)
+
+        if not session.is_streaming:
+            self._logger.warn("SessionState", "image_not_streaming", {
+                "tab_id": tab_id,
+            })
+            return False
+
+        session.add_pending_image(
+            data=data,
+            media_type=media_type,
+            caption=caption,
+            alt_text=alt_text,
+            source_tool=source_tool
+        )
+
+        self._logger.info("SessionState", "image_queued", {
+            "tab_id": tab_id,
+            "media_type": media_type,
+            "has_caption": bool(caption),
+            "source_tool": source_tool,
+            "pending_count": len(session.pending_images),
+        })
+
+        return True
 
     # =========================================================================
     # Question Groups

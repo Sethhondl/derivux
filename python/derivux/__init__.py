@@ -68,6 +68,7 @@ from .engine import (
     get_subprocess_client,
     initialize_subprocess_engine,
     shutdown_subprocess_engine,
+    restart_subprocess_engine,
     # Errors
     MatlabError,
     MatlabExecutionError,
@@ -132,6 +133,7 @@ __all__ = [
     "get_subprocess_client",
     "initialize_subprocess_engine",
     "shutdown_subprocess_engine",
+    "restart_subprocess_engine",
     "MatlabError",
     "MatlabExecutionError",
     "MatlabTimeoutError",

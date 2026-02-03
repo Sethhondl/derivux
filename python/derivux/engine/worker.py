@@ -13,12 +13,62 @@ Architecture:
     └─────────────────┘              └─────────────────────┘
 
 The worker communicates via stdin/stdout JSON messages.
+Stderr is used for structured JSON logging (parsed by SubprocessClient).
+
+Logging Format:
+    LOG:{"level":"info","component":"Worker","event":"connected","data":{...}}
+
+This allows the parent process to parse and route logs to the main logger.
 """
 
 import json
 import sys
+import tempfile
 import traceback
-from typing import Optional
+import os
+from datetime import datetime
+from typing import Optional, List, Dict, Any
+
+
+def log_structured(level: str, event: str, data: Optional[Dict[str, Any]] = None) -> None:
+    """Send a structured log message via stderr.
+
+    The parent process (SubprocessClient) parses these and routes
+    them to the main Derivux logging system.
+
+    Args:
+        level: Log level (debug, info, warn, error)
+        event: Event name (e.g., 'connected', 'figure_captured')
+        data: Optional dictionary of event data
+    """
+    msg = {
+        "level": level,
+        "component": "Worker",
+        "event": event,
+        "data": data or {},
+        "timestamp": datetime.utcnow().isoformat() + "Z"
+    }
+    print(f"LOG:{json.dumps(msg)}", file=sys.stderr, flush=True)
+
+
+def log_debug(event: str, data: Optional[Dict[str, Any]] = None) -> None:
+    """Log a debug message."""
+    log_structured("debug", event, data)
+
+
+def log_info(event: str, data: Optional[Dict[str, Any]] = None) -> None:
+    """Log an info message."""
+    log_structured("info", event, data)
+
+
+def log_warn(event: str, data: Optional[Dict[str, Any]] = None) -> None:
+    """Log a warning message."""
+    log_structured("warn", event, data)
+
+
+def log_error(event: str, data: Optional[Dict[str, Any]] = None) -> None:
+    """Log an error message."""
+    log_structured("error", event, data)
 
 
 def run_worker():
@@ -73,6 +123,10 @@ def run_worker():
                         send_error(request_id, "No shared MATLAB sessions found")
                         continue
 
+                # Suppress figure pop-ups globally for this session
+                engine.evalc("set(0, 'DefaultFigureVisible', 'off')", nargout=0)
+
+                log_info("connected", {"session": session_name})
                 send_response({
                     "request_id": request_id,
                     "success": True,
@@ -92,43 +146,19 @@ def run_worker():
                 try:
                     output = engine.evalc(code, nargout=1)
                 except Exception as exec_err:
+                    log_error("code_execution_failed", {"error": str(exec_err)})
                     send_error(request_id, str(exec_err))
                     continue
 
                 # Capture figures if requested
                 figures = []
                 if capture_figures:
-                    try:
-                        # Get list of figure handles
-                        fig_handles = engine.findall(0, 'Type', 'figure', nargout=1)
-                        if fig_handles:
-                            import tempfile
-                            import base64
-                            import os
+                    figures = capture_matlab_figures(engine)
 
-                            for fig in fig_handles:
-                                try:
-                                    # Save figure to temp file
-                                    with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
-                                        temp_path = f.name
-
-                                    engine.saveas(fig, temp_path, 'png', nargout=0)
-
-                                    # Read and encode as base64
-                                    with open(temp_path, 'rb') as f:
-                                        img_data = base64.b64encode(f.read()).decode('utf-8')
-
-                                    figures.append({
-                                        "type": "image",
-                                        "media_type": "image/png",
-                                        "data": img_data
-                                    })
-
-                                    os.unlink(temp_path)
-                                except Exception:
-                                    pass  # Skip figures that can't be captured
-                    except Exception:
-                        pass  # Figure capture is best-effort
+                log_debug("execute_complete", {
+                    "output_length": len(output) if output else 0,
+                    "figure_count": len(figures)
+                })
 
                 send_response({
                     "request_id": request_id,
@@ -185,6 +215,7 @@ def run_worker():
 
             elif cmd_type == "quit":
                 # Graceful shutdown
+                log_info("shutdown", {})
                 send_response({
                     "request_id": request_id,
                     "success": True
@@ -195,6 +226,10 @@ def run_worker():
                 send_error(request_id, f"Unknown command type: {cmd_type}")
 
         except Exception as e:
+            log_error("worker_error", {
+                "error": str(e),
+                "traceback": traceback.format_exc()
+            })
             send_error(request_id, f"Worker error: {e}\n{traceback.format_exc()}")
 
     # Cleanup
@@ -203,6 +238,117 @@ def run_worker():
             engine.quit()
         except Exception:
             pass
+
+
+def capture_matlab_figures(engine) -> List[Dict[str, Any]]:
+    """Capture all MATLAB figures as PNG images.
+
+    Uses exportgraphics() which works for both traditional figures
+    and uifigures (App Designer figures). Only excludes the Derivux
+    panel by name.
+
+    Args:
+        engine: Connected MATLAB engine instance
+
+    Returns:
+        List of figure data dicts with file_path, media_type, etc.
+        The file_path contains the temp file location for the parent
+        process to read and encode.
+    """
+    figures: List[Dict[str, Any]] = []
+
+    try:
+        # Find all figures except Derivux panel
+        engine.evalc("""
+            derivux_all_figs_ = findall(groot, 'Type', 'figure');
+            derivux_fig_handles_ = [];
+            for derivux_i_ = 1:length(derivux_all_figs_)
+                derivux_f_ = derivux_all_figs_(derivux_i_);
+                % Skip Derivux panel (by name)
+                if strcmp(get(derivux_f_, 'Name'), 'Derivux')
+                    continue;
+                end
+                derivux_fig_handles_ = [derivux_fig_handles_; derivux_f_];
+            end
+            clear derivux_all_figs_ derivux_i_ derivux_f_;
+        """, nargout=0)
+
+        num_figs = int(engine.eval("length(derivux_fig_handles_)", nargout=1))
+
+        if num_figs == 0:
+            return figures
+
+        log_info("capturing_figures", {"count": num_figs})
+
+        for fig_number in range(1, num_figs + 1):
+            try:
+                # Extract figure title/name for caption
+                caption = ""
+                try:
+                    fig_name = engine.eval(
+                        f"get(derivux_fig_handles_({fig_number}), 'Name')",
+                        nargout=1
+                    )
+                    if fig_name and str(fig_name).strip():
+                        caption = str(fig_name).strip()
+                except Exception:
+                    pass
+
+                # Save figure to temp file
+                with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+                    temp_path = f.name
+
+                # Use exportgraphics() - works for both figures AND uifigures
+                engine.evalc("drawnow", nargout=0)
+                engine.evalc(
+                    f"exportgraphics(derivux_fig_handles_({fig_number}), "
+                    f"'{temp_path}', 'Resolution', 150)",
+                    nargout=0
+                )
+
+                figure_data = {
+                    "type": "image",
+                    "media_type": "image/png",
+                    "file_path": temp_path,
+                    "source_tool": "matlab_execute",
+                    "figure_number": fig_number
+                }
+                if caption:
+                    figure_data["caption"] = caption
+                    figure_data["alt_text"] = f"MATLAB figure: {caption}"
+                else:
+                    figure_data["alt_text"] = f"MATLAB Figure {fig_number}"
+
+                figures.append(figure_data)
+
+                log_debug("figure_captured", {
+                    "figure_number": fig_number,
+                    "has_caption": bool(caption),
+                    "temp_path": temp_path
+                })
+
+                # Close figure after capturing to prevent accumulation
+                try:
+                    engine.evalc(f"close(derivux_fig_handles_({fig_number}))", nargout=0)
+                except Exception:
+                    pass
+
+            except Exception as fig_err:
+                log_warn("figure_capture_failed", {
+                    "figure_number": fig_number,
+                    "error": str(fig_err)
+                })
+
+        # Clean up temporary variable
+        try:
+            engine.evalc("clear derivux_fig_handles_", nargout=0)
+        except Exception:
+            pass
+
+    except Exception as e:
+        log_error("figure_capture_error", {"error": str(e)})
+
+    return figures
 
 
 if __name__ == "__main__":

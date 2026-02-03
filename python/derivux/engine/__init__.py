@@ -46,6 +46,7 @@ from .subprocess_client import (
     get_subprocess_client,
     initialize_subprocess_engine,
     shutdown_subprocess_engine,
+    restart_subprocess_engine,
 )
 
 __all__ = [
@@ -69,4 +70,5 @@ __all__ = [
     "get_subprocess_client",
     "initialize_subprocess_engine",
     "shutdown_subprocess_engine",
+    "restart_subprocess_engine",
 ]

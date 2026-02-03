@@ -484,7 +484,9 @@ classdef ChatUIController < handle
 
             try
                 % Check for activity-based timeout (no content received recently)
-                if ~isempty(obj.LastActivityTime)
+                % Both times must be valid uint64 tic values
+                if ~isempty(obj.LastActivityTime) && isa(obj.LastActivityTime, 'uint64') && ...
+                   ~isempty(obj.PollingStartTime) && isa(obj.PollingStartTime, 'uint64')
                     inactiveTime = toc(obj.LastActivityTime);
                     totalTime = toc(obj.PollingStartTime);
 
@@ -634,6 +636,9 @@ classdef ChatUIController < handle
             %SENDIMAGE Send an image to the UI
             %
             %   source: struct with 'type', 'media_type', 'data' fields
+            %   Optional: 'caption', 'alt_text', 'source_tool' for metadata
+            %
+            %   Images are persisted to Python session state for tab switches.
 
             if isa(source, 'py.dict')
                 source = obj.pyDictToStruct(source);
@@ -655,6 +660,38 @@ classdef ChatUIController < handle
                 imageData.data = char(source.data);
             else
                 return;  % No image data, skip
+            end
+
+            % Extract optional metadata
+            caption = '';
+            altText = '';
+            sourceTool = '';
+            if isfield(source, 'caption')
+                caption = char(source.caption);
+                imageData.caption = caption;
+            end
+            if isfield(source, 'alt_text')
+                altText = char(source.alt_text);
+                imageData.alt_text = altText;
+            end
+            if isfield(source, 'source_tool')
+                sourceTool = char(source.source_tool);
+                imageData.source_tool = sourceTool;
+            end
+
+            % Persist image to Python session state for tab switch/refresh survival
+            if ~isempty(obj.PythonBridge) && ~isempty(obj.InitiatingTabId) && obj.IsStreaming
+                try
+                    obj.PythonBridge.add_streaming_image(...
+                        obj.InitiatingTabId, ...
+                        imageData.data, ...
+                        imageData.media_type, ...
+                        caption, ...
+                        altText, ...
+                        sourceTool);
+                catch ME
+                    obj.Logger.warn('ChatUIController', 'image_persist_failed', struct('error', ME.message));
+                end
             end
 
             obj.sendToJS('showImage', imageData);

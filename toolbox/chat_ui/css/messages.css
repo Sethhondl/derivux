@@ -292,3 +292,67 @@
     border-radius: 4px;
     border-left: 3px solid var(--accent-color);
 }
+
+/* ==========================================================================
+   Markdown-style Figures with Captions
+   ========================================================================== */
+
+/* Figure container - wraps image and optional caption */
+.message-figure {
+    margin: 12px 0;
+    padding: 0;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background-color: var(--bg-secondary);
+    overflow: hidden;
+    display: inline-block;
+    max-width: 100%;
+}
+
+/* MATLAB plot indicator - blue left border accent */
+.message-figure.matlab-image {
+    border-left: 4px solid var(--accent-color);
+}
+
+/* Simulink diagram indicator - green left border accent */
+.message-figure.simulink-image {
+    border-left: 4px solid #22c55e;
+}
+
+/* Figure caption styling */
+.image-caption {
+    padding: 8px 12px;
+    font-size: 13px;
+    font-style: italic;
+    color: var(--text-secondary);
+    text-align: center;
+    background-color: var(--bg-tertiary);
+    border-top: 1px solid var(--border-color);
+}
+
+/* Override image-wrapper in figure context */
+.message-figure .image-wrapper {
+    display: block;
+}
+
+/* Override message-image in figure context */
+.message-figure .message-image {
+    border-radius: 0;
+    display: block;
+    width: 100%;
+}
+
+/* ==========================================================================
+   Enhanced Image Modal
+   ========================================================================== */
+
+/* Modal caption below image */
+.image-modal-caption {
+    padding: 12px 16px;
+    font-size: 14px;
+    font-style: italic;
+    color: var(--text-secondary);
+    text-align: center;
+    background-color: var(--bg-secondary);
+    border-top: 1px solid var(--border-color);
+}
