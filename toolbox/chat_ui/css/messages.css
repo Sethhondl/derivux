@@ -99,6 +99,11 @@
     line-height: 1.5;
 }
 
+/* Pending Line - incomplete line during streaming (not yet newline terminated) */
+.pending-line {
+    opacity: 0.9;
+}
+
 /* Welcome Message */
 .welcome-message {
     text-align: center;

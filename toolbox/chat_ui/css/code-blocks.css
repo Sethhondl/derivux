@@ -199,3 +199,31 @@ code:not(pre code) {
 .hljs-variable {
     color: var(--syntax-variable);
 }
+
+/* Streaming Code Block - in-progress code blocks during streaming */
+.code-block-streaming {
+    font-family: 'SF Mono', 'Menlo', 'Monaco', 'Consolas', monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    background-color: var(--code-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 12px;
+    margin: 12px 0;
+    white-space: pre-wrap;
+    overflow-x: auto;
+}
+
+.language-label-streaming {
+    font-size: 11px;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    font-weight: 500;
+    letter-spacing: 0.3px;
+    background-color: var(--code-header-bg);
+    padding: 4px 8px;
+    margin: -12px -12px 8px -12px;
+    display: block;
+    border-bottom: 1px solid var(--border-color);
+    border-radius: 6px 6px 0 0;
+}

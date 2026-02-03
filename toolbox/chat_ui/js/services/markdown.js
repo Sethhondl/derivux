@@ -1,15 +1,18 @@
 /**
- * Markdown - Incremental markdown parser with O(n) streaming optimization
+ * Markdown - Incremental markdown parser with real-time streaming
  *
- * Provides full parsing and incremental append mode for efficient streaming.
- * During streaming, plain text chunks are appended directly (O(1)), while
- * structural changes trigger a full reparse (O(n)).
+ * Provides full parsing and line-by-line streaming for progressive rendering.
+ * During streaming, complete lines are parsed with full markdown while the
+ * pending (incomplete) line is escaped to avoid broken formatting.
  */
 var Markdown = (function() {
     'use strict';
 
     // Block ID counter for code blocks
     var blockIdCounter = 0;
+
+    // Track if we're inside an unclosed code block during streaming
+    var _inCodeBlock = false;
 
     /**
      * Reset block ID counter (call when starting new message)
@@ -160,12 +163,13 @@ var Markdown = (function() {
     }
 
     /**
-     * Incremental append for streaming
+     * Incremental append for streaming (legacy - kept for compatibility)
      * Returns either an append operation (O(1)) or replace (O(n))
      * @param {string} existingHtml - Current HTML content
      * @param {string} chunk - New text chunk
      * @param {string} fullText - Complete accumulated text
      * @returns {Object} { html: string, mode: 'append'|'replace' }
+     * @deprecated Use appendStreaming() for real-time markdown rendering
      */
     function append(existingHtml, chunk, fullText) {
         // If chunk contains structural elements, do full reparse
@@ -181,6 +185,124 @@ var Markdown = (function() {
             html: existingHtml + escapeHtml(chunk),
             mode: 'append'
         };
+    }
+
+    /**
+     * Update code block state by counting fence markers
+     * Odd count means we're inside an unclosed code block
+     * @param {string} text - Full accumulated text
+     */
+    function updateCodeBlockState(text) {
+        var fences = (text.match(/```/g) || []).length;
+        _inCodeBlock = (fences % 2 === 1);
+    }
+
+    /**
+     * Reset streaming state (call when starting new message)
+     */
+    function resetStreamingState() {
+        _inCodeBlock = false;
+    }
+
+    /**
+     * Parse only inline markdown (bold, italic, inline code)
+     * Used for pending lines where we don't want block-level formatting
+     * @param {string} text - Text to parse
+     * @returns {string} HTML with inline formatting
+     */
+    function parseInline(text) {
+        if (!text) return '';
+
+        var html = escapeHtml(text);
+
+        // Inline code (`code`)
+        html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+
+        // Bold (**text**)
+        html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+        // Italic (*text*)
+        html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+
+        return html;
+    }
+
+    /**
+     * Parse a text section with streaming logic (line-by-line)
+     * @param {string} text - Text section to parse
+     * @returns {string} HTML
+     */
+    function parseStreamingSection(text) {
+        if (!text) return '';
+
+        updateCodeBlockState(text);
+
+        // Inside unclosed code block - escape only, wait for close
+        if (_inCodeBlock) {
+            var codeHtml = escapeHtml(text);
+            codeHtml = codeHtml.replace(/^```(\w*)\n/gm, function(match, lang) {
+                return '<div class="code-block-streaming"><span class="language-label-streaming">' +
+                    escapeHtml(lang || 'code') + '</span>\n';
+            });
+            return codeHtml;
+        }
+
+        // Find the last newline to split complete vs pending lines
+        var lastNewline = text.lastIndexOf('\n');
+
+        if (lastNewline === -1) {
+            // No complete lines yet - apply inline markdown only
+            return parseInline(text);
+        }
+
+        // Split into complete lines and pending line
+        var completeLines = text.substring(0, lastNewline + 1);
+        var pendingLine = text.substring(lastNewline + 1);
+
+        // Parse complete lines with full markdown
+        var parsedHtml = parse(completeLines);
+
+        // Append pending line with inline markdown only (no block-level)
+        if (pendingLine) {
+            parsedHtml += '<span class="pending-line">' + parseInline(pendingLine) + '</span>';
+        }
+
+        return parsedHtml;
+    }
+
+    /**
+     * Streaming-aware markdown append with line-by-line parsing
+     * Parses complete lines with full markdown, keeps pending line as plain text
+     * Also handles tool markers with immediate styling
+     * @param {string} fullText - Complete accumulated text
+     * @returns {Object} { html: string, mode: 'replace' }
+     */
+    function appendStreaming(fullText) {
+        if (!fullText) {
+            return { html: '', mode: 'replace' };
+        }
+
+        // Handle tool markers with immediate styling (same as parseHybrid)
+        if (hasToolMarkers(fullText)) {
+            var parts = splitByToolMarkers(fullText);
+            var html = '';
+
+            for (var i = 0; i < parts.length; i++) {
+                var part = parts[i];
+                if (part.type === 'tool') {
+                    // Style tool markers immediately
+                    html += '<div class="tool-indicator">' + escapeHtml(part.text) + '</div>';
+                } else {
+                    // Parse prose with streaming logic
+                    html += parseStreamingSection(part.text);
+                }
+            }
+
+            return { html: html, mode: 'replace' };
+        }
+
+        // No tool markers - use regular streaming parse
+        return { html: parseStreamingSection(fullText), mode: 'replace' };
     }
 
     // Pattern for tool call markers
@@ -291,12 +413,15 @@ var Markdown = (function() {
     return {
         parse: parse,
         parseHybrid: parseHybrid,
+        parseInline: parseInline,
         splitByToolMarkers: splitByToolMarkers,
         append: append,
+        appendStreaming: appendStreaming,
         escapeHtml: escapeHtml,
         createCodeBlockHTML: createCodeBlockHTML,
         toPlainText: toPlainText,
-        resetBlockIds: resetBlockIds
+        resetBlockIds: resetBlockIds,
+        resetStreamingState: resetStreamingState
     };
 })();
 

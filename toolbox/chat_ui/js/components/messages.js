@@ -199,6 +199,9 @@ var Messages = (function() {
     function startStreaming() {
         if (!historyEl) return;
 
+        // Reset markdown streaming state for new message
+        Markdown.resetStreamingState();
+
         // ALWAYS clear existing streaming message first (fixes multiple streaming divs bug)
         var existing = document.getElementById('streaming-message');
         if (existing) {
@@ -231,30 +234,31 @@ var Messages = (function() {
     }
 
     /**
-     * Append text to the streaming message (O(n) optimized)
+     * Append text to the streaming message with real-time markdown
+     * Uses line-by-line parsing for progressive rendering
      * @param {string} chunk - New text chunk
      * @param {string} fullText - Complete accumulated text
      */
     function appendToStreaming(chunk, fullText) {
         var textDiv = document.getElementById('streaming-text');
         if (!textDiv) {
+            // No streaming div exists - this is a new stream
+            // Reset content state in case stream:start wasn't received
+            State.set('chat.streamContent', chunk);
+            State.set('chat.streamImages', []);
+            fullText = chunk;  // Use only the new chunk, not accumulated stale content
+
             startStreaming();
             textDiv = document.getElementById('streaming-text');
         }
 
         if (!textDiv) return;
 
-        // Use incremental markdown parsing
-        var currentHtml = textDiv.innerHTML.replace(/<span class="streaming-cursor"><\/span>$/, '');
-        var result = Markdown.append(currentHtml, chunk, fullText);
+        // Use streaming-aware markdown with line-by-line parsing
+        var result = Markdown.appendStreaming(fullText);
 
-        if (result.mode === 'replace') {
-            // Structural change - replace content
-            textDiv.innerHTML = result.html + '<span class="streaming-cursor"></span>';
-        } else {
-            // Plain text - append directly
-            textDiv.innerHTML = result.html + '<span class="streaming-cursor"></span>';
-        }
+        // Always replace content (streaming uses full text approach)
+        textDiv.innerHTML = result.html + '<span class="streaming-cursor"></span>';
 
         scrollToBottom();
     }
