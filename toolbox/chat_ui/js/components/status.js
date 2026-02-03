@@ -141,6 +141,16 @@ var Status = (function() {
         if (data.authMethod !== undefined) {
             updateAuthMethod(data.authMethod);
         }
+
+        // Update agent state (syncs MATLAB Settings to JavaScript)
+        // Use AgentManager.loadState for proper state management and localStorage sync
+        if (data.agent !== undefined) {
+            AgentManager.loadState({
+                agent: data.agent,
+                autoExecute: data.autoExecute,
+                bypassMode: data.bypassMode
+            });
+        }
     }
 
     /**

@@ -203,6 +203,10 @@ classdef DerivuxApp < handle
             % Add Python package to path
             obj.setupPythonPath();
 
+            % Share MATLAB engine so Python can connect to this session
+            % This allows the Python tools to execute code in the user's workspace
+            obj.shareEngineWithRetry();
+
             % Create Python bridge and configure logging
             obj.PythonBridge = py.derivux.MatlabBridge();
 
@@ -222,14 +226,18 @@ classdef DerivuxApp < handle
 
             % Sync agent-based settings from MATLAB to Python
             % This ensures the correct agent and global settings are active from startup
+            % Note: obj.Settings is a minimal struct; we need the full Settings class
             try
+                fullSettings = derivux.config.Settings.load();
                 % Switch to the saved agent
-                if strcmp(obj.Settings.agent, 'plan')
-                    obj.PythonBridge.toggle_primary_agent();  % Assuming default is build
+                if strcmp(fullSettings.agent, 'plan')
+                    obj.PythonBridge.toggle_primary_agent();  % Default is build
                 end
                 % Apply global settings
-                obj.PythonBridge.set_auto_execute(logical(obj.Settings.autoExecute));
-                obj.PythonBridge.set_bypass_mode(logical(obj.Settings.bypassMode));
+                obj.PythonBridge.set_auto_execute(logical(fullSettings.autoExecute));
+                obj.PythonBridge.set_bypass_mode(logical(fullSettings.bypassMode));
+                % Sync model setting
+                obj.PythonBridge.update_model(char(fullSettings.model));
             catch ME
                 obj.Logger.warn('DerivuxApp', 'python_settings_sync_failed', struct(...
                     'error', ME.message));
@@ -237,6 +245,82 @@ classdef DerivuxApp < handle
 
             % Create Simulink bridge (MATLAB-side)
             obj.SimulinkBridge = derivux.SimulinkBridge();
+
+            % Connect Python to MATLAB engine (MUST be after bridge creation)
+            % This cannot happen during MatlabBridge.__init__ because it would
+            % deadlock (MATLAB waiting for Python, Python trying to connect to MATLAB)
+            obj.connectPythonEngine();
+        end
+
+        function connectPythonEngine(obj)
+            %CONNECTPYTHONENGINE Connect Python to MATLAB's shared engine
+            %   Called after bridge creation to avoid deadlock.
+
+            try
+                connected = obj.PythonBridge.connect_engine();
+                if connected
+                    obj.Logger.info('DerivuxApp', 'python_engine_connected');
+                else
+                    obj.Logger.warn('DerivuxApp', 'python_engine_connect_failed');
+                end
+            catch ME
+                obj.Logger.warn('DerivuxApp', 'python_engine_connect_error', struct(...
+                    'error', ME.message));
+            end
+        end
+
+        function shareEngineWithRetry(obj)
+            %SHAREENGINEWITHRETRY Share MATLAB engine for Python connectivity
+            %   Handles name collisions from previous sessions by using
+            %   a unique session name if the default is taken.
+
+            % First check if already shared
+            try
+                sharedSessions = matlab.engine.engineName;
+                if ~isempty(sharedSessions)
+                    obj.Logger.debug('DerivuxApp', 'engine_already_shared', struct(...
+                        'name', sharedSessions));
+                    return;
+                end
+            catch
+                % engineName not available or not shared, continue
+            end
+
+            % Try to share with preferred name, fall back to unique name
+            sessionName = 'Derivux';
+            maxAttempts = 3;
+
+            for attempt = 1:maxAttempts
+                try
+                    matlab.engine.shareEngine(sessionName);
+                    obj.Logger.info('DerivuxApp', 'engine_shared', struct(...
+                        'name', sessionName, ...
+                        'attempt', attempt));
+                    return;
+                catch ME
+                    if contains(ME.message, 'already exists')
+                        % Name collision - try a unique name
+                        sessionName = sprintf('Derivux_%d', feature('getpid'));
+                        obj.Logger.debug('DerivuxApp', 'engine_name_collision', struct(...
+                            'trying', sessionName));
+                    else
+                        obj.Logger.warn('DerivuxApp', 'engine_share_failed', struct(...
+                            'error', ME.message, ...
+                            'attempt', attempt));
+                        if attempt == maxAttempts
+                            % Last attempt - try without a name (default)
+                            try
+                                matlab.engine.shareEngine();
+                                obj.Logger.info('DerivuxApp', 'engine_shared_default');
+                                return;
+                            catch ME2
+                                obj.Logger.warn('DerivuxApp', 'engine_share_failed_final', struct(...
+                                    'error', ME2.message));
+                            end
+                        end
+                    end
+                end
+            end
         end
 
         function setupPythonPath(~)

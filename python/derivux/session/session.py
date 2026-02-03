@@ -783,6 +783,7 @@ class SessionState:
             "tab_id": tab_id,
             "message_id": message.id,
             "role": role,
+            "content": content,
         })
 
         return message.to_js()
@@ -849,6 +850,7 @@ class SessionState:
         self._logger.info("SessionState", "streaming_finalized", {
             "tab_id": tab_id,
             "message_id": message.id,
+            "content": message.get_text(),
             "content_length": len(message.get_text()),
             "question_groups_count": len(message.get_question_groups()),
         })

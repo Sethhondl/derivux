@@ -66,13 +66,17 @@ classdef LogConfig < handle
                 return;
             end
 
-            % Determine log directory
+            % Determine base log directory
             if obj.LogDirectory == ""
                 % Default to logs/ in project root
-                logDir = obj.getDefaultLogDirectory();
+                baseDir = obj.getDefaultLogDirectory();
             else
-                logDir = obj.LogDirectory;
+                baseDir = obj.LogDirectory;
             end
+
+            % Organize logs by date for cleaner folder structure
+            dateFolder = char(datetime('now', 'Format', 'yyyy-MM-dd'));
+            logDir = fullfile(baseDir, dateFolder);
 
             % Ensure directory exists
             if ~isfolder(logDir)

@@ -632,6 +632,11 @@ class StructuredLogger:
             # Default to logs/ in project root
             log_dir = self._get_default_log_directory()
 
+        # Organize logs by date for cleaner folder structure
+        date_folder = datetime.now().strftime("%Y-%m-%d")
+        log_dir = log_dir / date_folder
+        log_dir.mkdir(parents=True, exist_ok=True)
+
         return log_dir / f"derivux_{self._session_id}.log"
 
     def _get_default_log_directory(self) -> Path:

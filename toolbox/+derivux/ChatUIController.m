@@ -882,15 +882,15 @@ classdef ChatUIController < handle
                         py.None, true, '', tabId);
 
                     % Start polling timer
-                    if ~isempty(obj.StreamingTimer) && isvalid(obj.StreamingTimer)
-                        stop(obj.StreamingTimer);
-                        delete(obj.StreamingTimer);
+                    if ~isempty(obj.PollingTimer) && isvalid(obj.PollingTimer)
+                        stop(obj.PollingTimer);
+                        delete(obj.PollingTimer);
                     end
-                    obj.StreamingTimer = timer(...
-                        'ExecutionMode', 'fixedRate', ...
-                        'Period', 0.1, ...
-                        'TimerFcn', @(~,~) obj.pollForContent());
-                    start(obj.StreamingTimer);
+                    obj.PollingTimer = timer(...
+                        'ExecutionMode', 'fixedSpacing', ...
+                        'Period', 0.05, ...  % 50ms polling
+                        'TimerFcn', @(~,~) obj.pollAsyncResponse());
+                    start(obj.PollingTimer);
                 end
 
             catch ME
