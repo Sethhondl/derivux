@@ -202,6 +202,11 @@
     padding-left: 24px;
 }
 
+.settings-hint-disabled {
+    opacity: 0.5;
+    font-style: italic;
+}
+
 /* Authentication Section */
 .auth-intro {
     font-size: 13px;
@@ -366,6 +371,82 @@
 
 .auth-hint a {
     color: var(--accent-color);
+}
+
+/* Auth Test Section */
+.auth-test-section {
+    border-top: 1px solid var(--border-color);
+    margin-top: 8px;
+    padding-top: 16px;
+}
+
+.auth-test-description {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-bottom: 12px;
+}
+
+.auth-test-result {
+    margin-top: 12px;
+    padding: 12px;
+    background-color: var(--bg-primary);
+    border-radius: 6px;
+    font-size: 12px;
+}
+
+.auth-test-status {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+}
+
+.auth-test-icon {
+    font-size: 18px;
+    flex-shrink: 0;
+    width: 24px;
+    text-align: center;
+}
+
+.auth-test-message {
+    flex: 1;
+    line-height: 1.5;
+    color: var(--text-primary);
+}
+
+.auth-test-success .auth-test-icon {
+    color: var(--success-color);
+}
+
+.auth-test-error .auth-test-icon {
+    color: var(--error-color);
+}
+
+.auth-test-loading .auth-test-icon {
+    color: var(--accent-color);
+    animation: spin 1s linear infinite;
+}
+
+.auth-test-recommendations {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-color);
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+.auth-test-recommendations strong {
+    color: var(--text-primary);
+    display: block;
+    margin-bottom: 6px;
+}
+
+.auth-test-recommendations ul {
+    margin: 0;
+    padding-left: 18px;
+}
+
+.auth-test-recommendations li {
+    margin-bottom: 4px;
 }
 
 /* Execution Intent Modal */

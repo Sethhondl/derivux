@@ -204,6 +204,180 @@ class MockMatlabEngine:
             )
             return ""
 
+        # =====================================================================
+        # Control System Toolbox functions
+        # (Must be checked BEFORE generic assignment handler)
+        # =====================================================================
+
+        # tf() - Transfer function creation
+        tf_match = re.match(r"(\w+)\s*=\s*tf\((.+)\)", code)
+        if tf_match:
+            var_name = tf_match.group(1)
+            self._workspace[var_name] = MockVariable(
+                name=var_name,
+                value=f"tf({tf_match.group(2)})",
+                type="tf",
+                size="[1, 1]"
+            )
+            return ""
+
+        # ss() - State-space model creation
+        ss_match = re.match(r"(\w+)\s*=\s*ss\((.+)\)", code)
+        if ss_match:
+            var_name = ss_match.group(1)
+            self._workspace[var_name] = MockVariable(
+                name=var_name,
+                value=f"ss({ss_match.group(2)})",
+                type="ss",
+                size="[1, 1]"
+            )
+            return ""
+
+        # pid() / pidtune() - PID controller creation
+        pid_match = re.match(r"(\w+)\s*=\s*(pid|pidtune)\((.+)\)", code)
+        if pid_match:
+            var_name = pid_match.group(1)
+            func = pid_match.group(2)
+            self._workspace[var_name] = MockVariable(
+                name=var_name,
+                value=f"{func}({pid_match.group(3)})",
+                type="pid",
+                size="[1, 1]"
+            )
+            return ""
+
+        # margin() - Stability margins (multi-output form)
+        margin_match = re.match(r"\[(\w+),\s*(\w+),\s*(\w+),\s*(\w+)\]\s*=\s*margin\((.+)\)", code)
+        if margin_match:
+            gm, pm, wcg, wcp = margin_match.group(1), margin_match.group(2), margin_match.group(3), margin_match.group(4)
+            self._workspace[gm] = MockVariable(name=gm, value="6.02", type="double", size="[1, 1]")
+            self._workspace[pm] = MockVariable(name=pm, value="45.0", type="double", size="[1, 1]")
+            self._workspace[wcg] = MockVariable(name=wcg, value="10.0", type="double", size="[1, 1]")
+            self._workspace[wcp] = MockVariable(name=wcp, value="3.14", type="double", size="[1, 1]")
+            return ""
+
+        # margin() - No-output form (display only)
+        if re.match(r"margin\(", code):
+            return "Gain Margin: 6.02 dB at 10.0 rad/s\nPhase Margin: 45.0 deg at 3.14 rad/s"
+
+        # stepinfo() - Step response metrics
+        stepinfo_match = re.match(r"(\w+)\s*=\s*stepinfo\((.+)\)", code)
+        if stepinfo_match:
+            var_name = stepinfo_match.group(1)
+            self._workspace[var_name] = MockVariable(
+                name=var_name,
+                value="struct(RiseTime=0.5, SettlingTime=2.0, Overshoot=10.0, Peak=1.1, PeakTime=0.8)",
+                type="struct",
+                size="[1, 1]"
+            )
+            return ""
+
+        # step() - Step response (data output form)
+        step_data_match = re.match(r"\[(\w+),\s*(\w+)\]\s*=\s*step\((.+)\)", code)
+        if step_data_match:
+            y_var, t_var = step_data_match.group(1), step_data_match.group(2)
+            self._workspace[y_var] = MockVariable(name=y_var, value="step_response_y", type="double", size="[100, 1]")
+            self._workspace[t_var] = MockVariable(name=t_var, value="step_response_t", type="double", size="[100, 1]")
+            return ""
+
+        # step() - No-output form (plot only)
+        if re.match(r"step\(", code):
+            return ""
+
+        # place() / acker() - Pole placement
+        place_match = re.match(r"(\w+)\s*=\s*(place|acker)\((.+)\)", code)
+        if place_match:
+            var_name = place_match.group(1)
+            self._workspace[var_name] = MockVariable(
+                name=var_name,
+                value="[1.0, 2.0, 3.0]",
+                type="double",
+                size="[1, 3]"
+            )
+            return ""
+
+        # lqr() - Linear quadratic regulator
+        lqr_match = re.match(r"\[(\w+),\s*(\w+),\s*(\w+)\]\s*=\s*lqr\((.+)\)", code)
+        if lqr_match:
+            k_var, s_var, e_var = lqr_match.group(1), lqr_match.group(2), lqr_match.group(3)
+            self._workspace[k_var] = MockVariable(name=k_var, value="[1.0, 2.0]", type="double", size="[1, 2]")
+            self._workspace[s_var] = MockVariable(name=s_var, value="lqr_S", type="double", size="[2, 2]")
+            self._workspace[e_var] = MockVariable(name=e_var, value="[-1.0, -2.0]", type="double", size="[2, 1]")
+            return ""
+
+        # eig() - Eigenvalues
+        eig_match = re.match(r"(\w+)\s*=\s*eig\((.+)\)", code)
+        if eig_match:
+            var_name = eig_match.group(1)
+            self._workspace[var_name] = MockVariable(
+                name=var_name,
+                value="[-1.0+1.0i, -1.0-1.0i, -3.0]",
+                type="double",
+                size="[3, 1]"
+            )
+            return ""
+
+        # butter() - Butterworth filter design
+        butter_match = re.match(r"\[(\w+),\s*(\w+)\]\s*=\s*butter\((.+)\)", code)
+        if butter_match:
+            b_var, a_var = butter_match.group(1), butter_match.group(2)
+            self._workspace[b_var] = MockVariable(name=b_var, value="[0.0675, 0.2025, 0.2025, 0.0675]", type="double", size="[1, 4]")
+            self._workspace[a_var] = MockVariable(name=a_var, value="[1.0, -0.5, 0.333, -0.083]", type="double", size="[1, 4]")
+            return ""
+
+        # freqz() - Frequency response of digital filter
+        freqz_match = re.match(r"\[(\w+),\s*(\w+)\]\s*=\s*freqz\((.+)\)", code)
+        if freqz_match:
+            h_var, w_var = freqz_match.group(1), freqz_match.group(2)
+            self._workspace[h_var] = MockVariable(name=h_var, value="freqz_H", type="double", size="[512, 1]")
+            self._workspace[w_var] = MockVariable(name=w_var, value="freqz_w", type="double", size="[512, 1]")
+            return ""
+
+        # bode(), rlocus(), nyquist() - Plotting commands (acknowledge)
+        if any(re.match(rf"{cmd}\(", code) for cmd in ["bode", "rlocus", "nyquist"]):
+            return ""
+
+        # feedback() - Closed-loop transfer function
+        feedback_match = re.match(r"(\w+)\s*=\s*feedback\((.+)\)", code)
+        if feedback_match:
+            var_name = feedback_match.group(1)
+            self._workspace[var_name] = MockVariable(
+                name=var_name,
+                value=f"feedback({feedback_match.group(2)})",
+                type="tf",
+                size="[1, 1]"
+            )
+            return ""
+
+        # series() / parallel() - System interconnection
+        conn_match = re.match(r"(\w+)\s*=\s*(series|parallel)\((.+)\)", code)
+        if conn_match:
+            var_name = conn_match.group(1)
+            func = conn_match.group(2)
+            self._workspace[var_name] = MockVariable(
+                name=var_name,
+                value=f"{func}({conn_match.group(3)})",
+                type="tf",
+                size="[1, 1]"
+            )
+            return ""
+
+        # pole() / zero() - System poles/zeros
+        pz_match = re.match(r"(\w+)\s*=\s*(pole|zero)\((.+)\)", code)
+        if pz_match:
+            var_name = pz_match.group(1)
+            self._workspace[var_name] = MockVariable(
+                name=var_name,
+                value="[-1.0+1.0i, -1.0-1.0i]",
+                type="double",
+                size="[2, 1]"
+            )
+            return ""
+
+        # =====================================================================
+        # Generic handlers (must come AFTER specific function matchers)
+        # =====================================================================
+
         # Handle simple variable assignment (e.g., x = 5)
         assign_match = re.match(r"(\w+)\s*=\s*(.+)", code)
         if assign_match:
@@ -344,21 +518,29 @@ def inject_mock_engine() -> MockMatlabEngine:
     This replaces the real get_engine function with one that returns
     the mock engine, allowing offline testing.
 
+    Note: The legacy derivux.matlab_engine module was refactored into
+    derivux.engine.subprocess_client. If the old module is not found,
+    we still return a usable mock engine (used directly by E2E agent
+    and standalone agent).
+
     Returns:
         The mock engine instance.
     """
     global _original_get_engine
 
-    # Import here to avoid circular imports
-    from derivux import matlab_engine
-
-    # Save original if not already saved
-    if _original_get_engine is None:
-        _original_get_engine = matlab_engine.get_engine
-
-    # Create mock and inject
     mock = get_mock_engine()
-    matlab_engine.get_engine = lambda: mock
+
+    try:
+        from derivux import matlab_engine
+
+        # Save original if not already saved
+        if _original_get_engine is None:
+            _original_get_engine = matlab_engine.get_engine
+
+        matlab_engine.get_engine = lambda: mock
+    except (ImportError, AttributeError):
+        # matlab_engine module was refactored away; mock is used directly
+        pass
 
     return mock
 
@@ -368,6 +550,9 @@ def restore_real_engine() -> None:
     global _original_get_engine
 
     if _original_get_engine is not None:
-        from derivux import matlab_engine
-        matlab_engine.get_engine = _original_get_engine
+        try:
+            from derivux import matlab_engine
+            matlab_engine.get_engine = _original_get_engine
+        except (ImportError, AttributeError):
+            pass
         _original_get_engine = None

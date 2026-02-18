@@ -37,6 +37,8 @@ var Bridge = (function() {
         'authStatusUpdate': 'auth:status',
         'apiKeyValidationResult': 'auth:apikey:result',
         'cliLoginResult': 'auth:cli:result',
+        'authSwitchResult': 'auth:switch:result',
+        'authTestResult': 'auth:test:result',
 
         // Tab/session events
         'fullStateResponse': 'session:state',
@@ -61,7 +63,10 @@ var Bridge = (function() {
         'showDoomLoopOptions': 'options:doomloop',
 
         // Image events
-        'imageDataResponse': 'image:data'
+        'imageDataResponse': 'image:data',
+
+        // Export events
+        'exportSessionResponse': 'export:response'
     };
 
     // All outbound event names (for documentation)
@@ -79,6 +84,8 @@ var Bridge = (function() {
         'clearApiKey',
         'cliLogin',
         'setAuthMethod',
+        'switchAuthMethod',
+        'testAuthConnection',
         'createSession',
         'closeSession',
         'switchSession',
@@ -95,7 +102,8 @@ var Bridge = (function() {
         'optionSelected',
         'doomLoopAction',
         'dismissIntervention',
-        'getImageById'
+        'getImageById',
+        'exportSession'
     ];
 
     // Pending image callbacks (for async image loading)

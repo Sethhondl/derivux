@@ -22,6 +22,7 @@ import time
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple, Union
 
 from ..agent import Agent, AgentConfig
+from ..config.models import DEFAULT_MODEL_ID, EXTENDED_CONTEXT_BETA, get_model
 from ..permission import Permission
 from ..tool import Tool
 from ..tool.builtin import register_builtin_tools, ToolNames
@@ -75,6 +76,9 @@ COMPACTION_MIN_MESSAGES = 10
 # ==============================================================================
 # Doom Loop Detection Constants (inspired by OpenCode)
 # ==============================================================================
+
+# Number of tool calls between progress checkpoint messages
+CHECKPOINT_INTERVAL = 15
 
 # Number of identical tool calls that triggers doom loop detection
 DOOM_LOOP_THRESHOLD = 3
@@ -662,14 +666,16 @@ class SessionProcessor:
         await processor.stop()
     """
 
-    def __init__(self, model: Optional[str] = None):
+    def __init__(self, model: Optional[str] = None, extended_context: bool = False):
         """Initialize the session processor.
 
         Args:
             model: Claude model ID (uses default if None)
+            extended_context: Enable 1M token context beta for supported models
         """
         self._logger = get_logger()
-        self._model = model or "claude-sonnet-4-5"
+        self._model = model or DEFAULT_MODEL_ID
+        self._extended_context = extended_context
         self._client: Optional[ClaudeSDKClient] = None
         # Store agent NAME (string reference), not object
         # This prevents serialization issues across MATLAB/Python boundary
@@ -677,10 +683,14 @@ class SessionProcessor:
         self._mcp_server = None
         self._session_id: Optional[str] = None
         self._turn_count = 0
+        self._client_entry_task_id: Optional[int] = None  # Track task that entered SDK context
 
         # Doom loop detection state
         self._doom_loop_state = DoomLoopState()
         self._doom_loop_callback: Optional[Callable[[str, Dict], str]] = None
+
+        # Progress checkpoint counter
+        self._session_tool_count = 0
 
         # Ensure tools are registered
         register_builtin_tools()
@@ -793,16 +803,24 @@ class SessionProcessor:
         if thinking_budget:
             options.thinking_budget = thinking_budget
 
+        # Enable extended context beta if requested and model supports it
+        if self._extended_context:
+            model_info = get_model(self._model)
+            if model_info and model_info.supports_extended_context:
+                options.betas = [EXTENDED_CONTEXT_BETA]
+
         self._logger.info("SessionProcessor", "starting", {
             "agent": agent_name,
             "model": self._model,
             "tools_count": len(allowed_tools),
             "has_context": conversation_messages is not None and len(conversation_messages) > 0,
+            "extended_context": self._extended_context,
         })
 
         # Start client
         self._client = ClaudeSDKClient(options=options)
         await self._client.__aenter__()
+        self._client_entry_task_id = id(asyncio.current_task())
 
     async def stop(self) -> None:
         """Stop the current session.
@@ -818,11 +836,21 @@ class SessionProcessor:
                 "turns": self._turn_count,
             })
             try:
-                # Add timeout to prevent hanging on SDK cleanup
-                await asyncio.wait_for(
-                    self._client.__aexit__(None, None, None),
-                    timeout=5.0
-                )
+                current_task_id = id(asyncio.current_task())
+
+                # If called from different task, skip __aexit__ to avoid cancel scope error
+                # The SDK will clean up when the original task completes
+                if self._client_entry_task_id and current_task_id != self._client_entry_task_id:
+                    self._logger.debug("SessionProcessor", "stop_cross_task", {
+                        "agent": self._current_agent_name or "unknown",
+                        "reason": "Skipping __aexit__ - called from different task",
+                    })
+                else:
+                    # Same task - safe to call __aexit__
+                    await asyncio.wait_for(
+                        self._client.__aexit__(None, None, None),
+                        timeout=5.0
+                    )
             except RuntimeError as e:
                 # Handle cancel scope mismatch from different async tasks
                 # This occurs when stop() is called from a different task than start()
@@ -848,6 +876,8 @@ class SessionProcessor:
                 self._client = None
                 self._current_agent_name = None
                 self._turn_count = 0
+                self._client_entry_task_id = None
+                self._session_tool_count = 0
 
     async def query(self, prompt: str) -> AsyncIterator[Dict[str, Any]]:
         """Send a query and stream response content.
@@ -948,6 +978,14 @@ class SessionProcessor:
                                         # Clear loop state but continue with tool
                                         self._doom_loop_state.clear()
 
+                            # Progress checkpoint: emit periodic markers
+                            self._session_tool_count += 1
+                            if self._session_tool_count % CHECKPOINT_INTERVAL == 0:
+                                yield {
+                                    "type": "text",
+                                    "text": f"\n\n_Progress: {self._session_tool_count} tool calls completed_\n\n"
+                                }
+
                             yield {"type": "tool_use", "name": tool_name, "args": tool_args}
 
             elif msg_type in ('ToolResult', 'McpToolResult', 'McpToolResultMessage'):
@@ -984,7 +1022,8 @@ class SessionProcessor:
                 else:
                     self._logger.debug("SessionProcessor", "tool_result_received", log_data)
 
-                # Extract images from tool results
+                # Extract images and text from tool results
+                result_text_parts = []
                 if hasattr(message, 'content'):
                     for block in message.content:
                         if isinstance(block, dict):
@@ -993,11 +1032,27 @@ class SessionProcessor:
                                     "type": "image",
                                     "source": block.get('source', {})
                                 }
+                            elif block.get('type') == 'text':
+                                text = block.get('text', '')
+                                if text:
+                                    result_text_parts.append(text)
                         elif hasattr(block, 'type') and block.type == 'image':
                             yield {
                                 "type": "image",
                                 "source": block.source if hasattr(block, 'source') else {}
                             }
+                        elif hasattr(block, 'text'):
+                            text = block.text
+                            if text:
+                                result_text_parts.append(text)
+
+                # Yield tool result text for downstream consumers (e.g. evals)
+                if result_text_parts:
+                    yield {
+                        "type": "tool_result",
+                        "text": "\n".join(result_text_parts),
+                        "is_error": is_error,
+                    }
 
             elif msg_type == 'ResultMessage':
                 if hasattr(message, 'session_id'):
@@ -1028,6 +1083,7 @@ class SessionProcessor:
             'text': '',
             'images': [],
             'tool_uses': [],
+            'tool_results': [],
             'session_id': self._session_id,
         }
 
@@ -1038,6 +1094,11 @@ class SessionProcessor:
                 result['images'].append(content.get('source', {}))
             elif content.get('type') == 'tool_use':
                 result['tool_uses'].append(content.get('name', ''))
+            elif content.get('type') == 'tool_result':
+                result['tool_results'].append({
+                    'text': content.get('text', ''),
+                    'is_error': content.get('is_error', False),
+                })
 
         result['session_id'] = self._session_id
         return result
@@ -1145,14 +1206,20 @@ class SessionProcessor:
         Returns:
             List of qualified tool names for SDK
         """
-        all_tool_names = ToolNames.all_tools()
+        from ..matlab import get_all_matlab_tools
+        from ..simulink import get_all_simulink_tools
+
+        # Get all actual tool classes (same source as MCP server uses)
+        tool_classes = get_all_matlab_tools() + get_all_simulink_tools()
         allowed = []
 
-        for name in all_tool_names:
-            if Permission.is_allowed(name):
-                tool = Tool.get(name)
-                if tool:
-                    allowed.append(tool.qualified_name)
+        # Check permissions for each tool class by its ID
+        for tool_class in tool_classes:
+            tool_id = getattr(tool_class, 'id', None)
+            if tool_id and Permission.is_allowed(tool_id):
+                # MCP tools use format: mcp__matlab__{tool_id}
+                qualified_name = f"mcp__matlab__{tool_id}"
+                allowed.append(qualified_name)
 
         # Always include basic read tools if allowed
         basic_tools = ["Read", "Glob", "Grep"]
@@ -1200,6 +1267,14 @@ class SessionProcessor:
             model: Claude model ID
         """
         self._model = model
+
+    def set_extended_context(self, enabled: bool) -> None:
+        """Enable or disable extended context for future sessions.
+
+        Args:
+            enabled: Whether to enable 1M token context beta
+        """
+        self._extended_context = enabled
 
     # =========================================================================
     # Doom Loop Detection API

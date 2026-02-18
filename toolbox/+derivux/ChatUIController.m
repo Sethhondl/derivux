@@ -57,6 +57,15 @@ classdef ChatUIController < handle
             obj.ParentFigure = parent;
             obj.PythonBridge = pythonBridge;
             obj.CodeExecutor = derivux.CodeExecutor();
+
+            % Apply headless mode from settings
+            try
+                settings = derivux.config.Settings.load();
+                obj.CodeExecutor.HeadlessMode = logical(settings.headlessMode);
+            catch
+                obj.CodeExecutor.HeadlessMode = true;  % Default to headless
+            end
+
             obj.WorkspaceProvider = derivux.WorkspaceContextProvider();
             obj.Logger = derivux.logging.Logger.getInstance();
 
@@ -282,6 +291,9 @@ classdef ChatUIController < handle
                     case 'setAuthMethod'
                         obj.handleSetAuthMethod(eventData);
 
+                    case 'switchAuthMethod'
+                        obj.handleSwitchAuthMethod(eventData);
+
                     case 'validateApiKey'
                         obj.handleValidateApiKey(eventData);
 
@@ -293,6 +305,9 @@ classdef ChatUIController < handle
 
                     case 'requestAuthStatus'
                         obj.sendAuthStatus();
+
+                    case 'testAuthConnection'
+                        obj.handleTestAuthConnection(eventData);
 
                     case 'setExecutionMode'
                         obj.handleSetExecutionMode(eventData);
@@ -358,6 +373,10 @@ classdef ChatUIController < handle
                     % Lazy image loading from ImageStore
                     case 'getImageById'
                         obj.handleGetImageById(eventData);
+
+                    % Export conversation to markdown
+                    case 'exportSession'
+                        obj.handleExportSession(eventData);
 
                     otherwise
                         warning('ChatUIController:UnknownEvent', ...
@@ -1139,6 +1158,61 @@ classdef ChatUIController < handle
             end
         end
 
+        function handleExportSession(obj, eventData)
+            %HANDLEEXPORTSESSION Export conversation as markdown
+            %
+            %   Called when user clicks the export button. Routes to Python
+            %   to generate markdown and save images to logs/exports/.
+
+            if ~isfield(eventData, 'tabId') || isempty(eventData.tabId)
+                obj.sendToJS('exportSessionResponse', struct(...
+                    'success', false, ...
+                    'error', 'No tab ID provided'));
+                return;
+            end
+
+            tabId = char(eventData.tabId);
+
+            try
+                if ~isempty(obj.PythonBridge)
+                    % Call Python to export the session
+                    result = obj.PythonBridge.export_session_to_folder(tabId);
+
+                    if isstruct(result) && isfield(result, 'success')
+                        if result.success
+                            obj.sendToJS('exportSessionResponse', struct(...
+                                'success', true, ...
+                                'folderPath', char(result.folder_path)));
+
+                            obj.Logger.info('ChatUIController', 'session_exported', struct(...
+                                'tabId', tabId, ...
+                                'folderPath', char(result.folder_path)));
+                        else
+                            obj.sendToJS('exportSessionResponse', struct(...
+                                'success', false, ...
+                                'error', char(result.error)));
+                        end
+                    else
+                        obj.sendToJS('exportSessionResponse', struct(...
+                            'success', false, ...
+                            'error', 'Invalid response from Python'));
+                    end
+                else
+                    obj.sendToJS('exportSessionResponse', struct(...
+                        'success', false, ...
+                        'error', 'Python bridge not available'));
+                end
+            catch ME
+                obj.Logger.error('ChatUIController', 'export_session_error', struct(...
+                    'tabId', tabId, ...
+                    'error', ME.message));
+
+                obj.sendToJS('exportSessionResponse', struct(...
+                    'success', false, ...
+                    'error', ME.message));
+            end
+        end
+
         function onRunCode(obj, data)
             %ONRUNCODE Handle code execution request
             %
@@ -1307,6 +1381,17 @@ classdef ChatUIController < handle
                 % Get auth info from CredentialStore
                 authInfo = derivux.config.CredentialStore.getAuthInfo();
 
+                % Get available models from Python registry
+                availableModels = {};
+                if ~isempty(obj.PythonBridge)
+                    try
+                        pyModels = obj.PythonBridge.get_available_models();
+                        availableModels = obj.pyToJS(pyModels);
+                    catch
+                        % Fall back to empty - JS will use hardcoded defaults
+                    end
+                end
+
                 % Ensure all values are the correct type for JavaScript
                 settingsStruct = struct(...
                     'model', char(settings.model), ...
@@ -1323,14 +1408,16 @@ classdef ChatUIController < handle
                     'apiKeyMasked', authInfo.apiKeyMasked, ...
                     'agent', char(settings.agent), ...
                     'autoExecute', logical(settings.autoExecute), ...
-                    'bypassMode', logical(settings.bypassMode));
+                    'bypassMode', logical(settings.bypassMode), ...
+                    'extendedContext', logical(settings.extendedContext), ...
+                    'availableModels', availableModels);
                 obj.sendToJS('loadSettings', settingsStruct);
             catch ME
                 % Send default settings if loading fails
                 obj.Logger.warn('ChatUIController', 'settings_load_failed', struct(...
                     'error', ME.message));
                 defaultSettings = struct(...
-                    'model', 'claude-sonnet-4-5-20250514', ...
+                    'model', 'claude-opus-4-6', ...
                     'theme', 'dark', ...
                     'codeExecutionMode', 'prompt', ...
                     'loggingEnabled', true, ...
@@ -1344,7 +1431,9 @@ classdef ChatUIController < handle
                     'apiKeyMasked', '', ...
                     'agent', 'build', ...
                     'autoExecute', false, ...
-                    'bypassMode', false);
+                    'bypassMode', false, ...
+                    'extendedContext', false, ...
+                    'availableModels', {});
                 obj.sendToJS('loadSettings', defaultSettings);
             end
         end
@@ -1395,7 +1484,22 @@ classdef ChatUIController < handle
                     settings.bypassMode = data.bypassMode;
                 end
 
+                % Extended context setting
+                if isfield(data, 'extendedContext')
+                    settings.extendedContext = logical(data.extendedContext);
+                end
+
                 settings.save();
+
+                % Update Python bridge with extended context
+                if ~isempty(obj.PythonBridge) && isfield(data, 'extendedContext')
+                    try
+                        obj.PythonBridge.update_extended_context(logical(data.extendedContext));
+                    catch ME
+                        warning('ChatUIController:ExtendedContextError', ...
+                            'Error updating extended context in Python: %s', ME.message);
+                    end
+                end
 
                 % Update Python bridge with new model
                 if ~isempty(obj.PythonBridge) && isfield(data, 'model')
@@ -1457,6 +1561,11 @@ classdef ChatUIController < handle
                     end
                 end
 
+                % Update CodeExecutor headless mode
+                if isfield(data, 'headlessMode')
+                    obj.CodeExecutor.HeadlessMode = logical(data.headlessMode);
+                end
+
             catch ME
                 warning('ChatUIController:SettingsSaveError', ...
                     'Error saving settings: %s', ME.message);
@@ -1497,6 +1606,248 @@ classdef ChatUIController < handle
             catch ME
                 warning('ChatUIController:SetAuthMethodError', ...
                     'Error setting auth method: %s', ME.message);
+            end
+        end
+
+        function handleSwitchAuthMethod(obj, data)
+            %HANDLESWITCHAUTHMETHOD Hot-switch authentication method
+            %
+            %   This method performs a hot-switch between authentication methods,
+            %   reinitializing the Python SessionProcessor to use new credentials.
+            %   Unlike handleSetAuthMethod which only saves the preference, this
+            %   actually switches the active authentication.
+
+            try
+                % Get previous state for logging
+                previousAuthInfo = derivux.config.CredentialStore.getAuthInfo();
+
+                if ~isfield(data, 'method')
+                    obj.Logger.warn('ChatUIController', 'auth_switch_no_method', struct(...
+                        'error', 'No auth method specified in request'));
+                    obj.sendToJS('authSwitchResult', struct(...
+                        'success', false, ...
+                        'message', 'No auth method specified'));
+                    return;
+                end
+
+                method = char(data.method);
+
+                % Log the start of auth switch with context
+                obj.Logger.info('ChatUIController', 'auth_switch_started', struct(...
+                    'target_method', method, ...
+                    'previous_method', previousAuthInfo.authMethod, ...
+                    'previous_has_api_key', previousAuthInfo.hasApiKey, ...
+                    'previous_has_oauth', previousAuthInfo.hasOAuthToken, ...
+                    'api_key_in_request', isfield(data, 'apiKey') && ~isempty(data.apiKey)));
+
+                % Build credentials dict for Python
+                credentials = py.dict();
+                credentialSource = '';
+
+                if strcmp(method, 'api_key')
+                    % For API key mode, get key from request or storage
+                    if isfield(data, 'apiKey') && ~isempty(data.apiKey)
+                        apiKey = char(data.apiKey);
+                        credentialSource = 'request';
+                    else
+                        % Try to get from CredentialStore
+                        apiKey = derivux.config.CredentialStore.getApiKey();
+                        credentialSource = 'stored';
+                    end
+
+                    if isempty(apiKey)
+                        obj.Logger.warn('ChatUIController', 'auth_switch_missing_api_key', struct(...
+                            'method', method, ...
+                            'checked_request', true, ...
+                            'checked_store', true));
+                        obj.sendToJS('authSwitchResult', struct(...
+                            'success', false, ...
+                            'message', 'No API key available. Please enter an API key.'));
+                        return;
+                    end
+
+                    obj.Logger.debug('ChatUIController', 'auth_switch_credentials', struct(...
+                        'method', method, ...
+                        'credential_source', credentialSource, ...
+                        'key_length', length(apiKey)));
+
+                    credentials{'api_key'} = apiKey;
+
+                    % Store the key if it was provided in the request
+                    if isfield(data, 'apiKey') && ~isempty(data.apiKey)
+                        derivux.config.CredentialStore.setApiKey(apiKey);
+                        obj.Logger.debug('ChatUIController', 'auth_api_key_stored', struct(...
+                            'source', 'request'));
+                    end
+
+                elseif strcmp(method, 'subscription')
+                    % For subscription mode, OAuth token is optional
+                    % If stored, include it; otherwise SDK uses CLI auth
+                    oauthToken = derivux.config.CredentialStore.getOAuthToken();
+                    if ~isempty(oauthToken)
+                        credentials{'oauth_token'} = oauthToken;
+                        credentialSource = 'oauth_token';
+                        obj.Logger.debug('ChatUIController', 'auth_switch_credentials', struct(...
+                            'method', method, ...
+                            'credential_source', 'stored_oauth_token'));
+                    else
+                        credentialSource = 'cli_auth';
+                        obj.Logger.debug('ChatUIController', 'auth_switch_credentials', struct(...
+                            'method', method, ...
+                            'credential_source', 'cli_auth', ...
+                            'note', 'Using CLI-stored credentials'));
+                    end
+                end
+
+                % Call Python to perform the hot-switch
+                if ~isempty(obj.PythonBridge)
+                    obj.Logger.debug('ChatUIController', 'auth_switch_calling_python', struct(...
+                        'method', method));
+
+                    result = obj.PythonBridge.switch_auth_method(method, credentials);
+                    result = obj.pyDictToStruct(result);
+
+                    if result.success
+                        % Update MATLAB-side settings
+                        settings = derivux.config.Settings.load();
+                        settings.authMethod = method;
+                        settings.save();
+
+                        derivux.config.CredentialStore.setAuthMethod(method);
+
+                        % Update status bar
+                        obj.updateStatusBar();
+
+                        % Send success to UI
+                        obj.sendToJS('authSwitchResult', struct(...
+                            'success', true, ...
+                            'message', char(result.message), ...
+                            'authInfo', obj.pyDictToStruct(result.auth_info)));
+
+                        % Also refresh full auth status
+                        obj.sendAuthStatus();
+
+                        % Log success with final state
+                        finalAuthInfo = derivux.config.CredentialStore.getAuthInfo();
+                        obj.Logger.info('ChatUIController', 'auth_switch_success', struct(...
+                            'method', method, ...
+                            'previous_method', previousAuthInfo.authMethod, ...
+                            'credential_source', credentialSource, ...
+                            'final_has_api_key', finalAuthInfo.hasApiKey, ...
+                            'final_has_oauth', finalAuthInfo.hasOAuthToken));
+                    else
+                        obj.sendToJS('authSwitchResult', struct(...
+                            'success', false, ...
+                            'message', char(result.message)));
+
+                        obj.Logger.warn('ChatUIController', 'auth_switch_failed', struct(...
+                            'method', method, ...
+                            'previous_method', previousAuthInfo.authMethod, ...
+                            'error_message', char(result.message), ...
+                            'credential_source', credentialSource));
+                    end
+                else
+                    obj.Logger.error('ChatUIController', 'auth_switch_no_bridge', struct(...
+                        'method', method, ...
+                        'error', 'Python bridge not available'));
+                    obj.sendToJS('authSwitchResult', struct(...
+                        'success', false, ...
+                        'message', 'Python bridge not available'));
+                end
+
+            catch ME
+                % Format stack for logging
+                stackInfo = '';
+                if ~isempty(ME.stack)
+                    stackInfo = sprintf('%s (line %d)', ME.stack(1).name, ME.stack(1).line);
+                end
+
+                obj.Logger.error('ChatUIController', 'auth_switch_exception', struct(...
+                    'error', ME.message, ...
+                    'identifier', ME.identifier, ...
+                    'location', stackInfo));
+
+                obj.sendToJS('authSwitchResult', struct(...
+                    'success', false, ...
+                    'message', ['Auth switch error: ', ME.message]));
+
+                warning('ChatUIController:SwitchAuthMethodError', ...
+                    'Error switching auth method: %s', ME.message);
+            end
+        end
+
+        function handleTestAuthConnection(obj, data)
+            %HANDLETESTAUTCONNECTION Test the current authentication setup
+            %
+            %   This diagnostic method tests whether authentication is properly
+            %   configured and optionally makes a test API call to verify it works.
+
+            try
+                % Determine if we should make an actual API call
+                makeApiCall = true;
+                if isfield(data, 'makeApiCall')
+                    makeApiCall = logical(data.makeApiCall);
+                end
+
+                obj.Logger.info('ChatUIController', 'auth_test_requested', struct(...
+                    'make_api_call', makeApiCall));
+
+                if ~isempty(obj.PythonBridge)
+                    % Call Python to perform the test
+                    result = obj.PythonBridge.test_auth_connection(makeApiCall);
+                    result = obj.pyDictToStruct(result);
+
+                    % Convert nested structs
+                    if isfield(result, 'env_state')
+                        result.envState = obj.pyDictToStruct(result.env_state);
+                    end
+                    if isfield(result, 'cli_status')
+                        result.cliStatus = obj.pyDictToStruct(result.cli_status);
+                    end
+                    if isfield(result, 'api_test')
+                        result.apiTest = obj.pyDictToStruct(result.api_test);
+                    end
+
+                    % Convert recommendations from Python list to cell array
+                    if isfield(result, 'recommendations')
+                        recs = result.recommendations;
+                        if isa(recs, 'py.list')
+                            result.recommendations = cell(recs);
+                        end
+                    end
+
+                    obj.Logger.info('ChatUIController', 'auth_test_complete', struct(...
+                        'success', result.success, ...
+                        'auth_method', char(result.auth_method), ...
+                        'diagnosis', char(result.diagnosis)));
+
+                    % Send result to UI
+                    obj.sendToJS('authTestResult', result);
+                else
+                    obj.Logger.error('ChatUIController', 'auth_test_no_bridge', struct(...
+                        'error', 'Python bridge not available'));
+
+                    obj.sendToJS('authTestResult', struct(...
+                        'success', false, ...
+                        'diagnosis', 'Python bridge not available', ...
+                        'recommendations', {{'Restart the application'}}));
+                end
+
+            catch ME
+                stackInfo = '';
+                if ~isempty(ME.stack)
+                    stackInfo = sprintf('%s (line %d)', ME.stack(1).name, ME.stack(1).line);
+                end
+
+                obj.Logger.error('ChatUIController', 'auth_test_exception', struct(...
+                    'error', ME.message, ...
+                    'identifier', ME.identifier, ...
+                    'location', stackInfo));
+
+                obj.sendToJS('authTestResult', struct(...
+                    'success', false, ...
+                    'diagnosis', ['Test error: ', ME.message], ...
+                    'recommendations', {{'Check the logs for details'}}));
             end
         end
 
@@ -1884,6 +2235,16 @@ classdef ChatUIController < handle
                 % Create in Python (source of truth)
                 if ~isempty(obj.PythonBridge)
                     obj.PythonBridge.create_tab(tabId, label);
+
+                    % Redirect MATLAB logger to conversation directory
+                    try
+                        convDir = char(obj.PythonBridge.get_conversation_dir(tabId));
+                        if ~isempty(convDir)
+                            obj.Logger.setConversationDir(convDir);
+                        end
+                    catch
+                        % Non-fatal: MATLAB log stays in bootstrap location
+                    end
                 end
 
                 obj.Logger.info('ChatUIController', 'session_created', struct(...
@@ -1948,6 +2309,16 @@ classdef ChatUIController < handle
 
                     % Switch tab in Python - returns JavaScript-compatible dict
                     pySessionData = obj.PythonBridge.switch_tab(fromTabId, tabId, scrollPos);
+
+                    % Redirect MATLAB logger to the new conversation directory
+                    try
+                        convDir = char(obj.PythonBridge.get_conversation_dir(tabId));
+                        if ~isempty(convDir)
+                            obj.Logger.setConversationDir(convDir);
+                        end
+                    catch
+                        % Non-fatal: MATLAB log stays in previous location
+                    end
 
                     % Convert using unified pyToJS() function
                     if ~isempty(pySessionData)
@@ -2474,6 +2845,8 @@ classdef ChatUIController < handle
 
         function shortName = getModelShortName(obj)
             %GETMODELSHORTNAME Get a short display name for the current model
+            %   Dynamically parses version from model ID pattern:
+            %   claude-{family}-{major}-{minor}[-datestamp]
 
             shortName = 'Claude';  % Default fallback
 
@@ -2481,19 +2854,14 @@ classdef ChatUIController < handle
                 settings = derivux.config.Settings.load();
                 modelId = char(settings.model);
 
-                % Map model IDs to short display names
-                if contains(modelId, 'opus')
-                    shortName = 'Opus 4.5';
-                elseif contains(modelId, 'sonnet')
-                    shortName = 'Sonnet 4.5';
-                elseif contains(modelId, 'haiku')
-                    shortName = 'Haiku 4.5';
-                else
-                    % Use last part of model ID if unrecognized
-                    parts = strsplit(modelId, '-');
-                    if numel(parts) >= 2
-                        shortName = [upper(parts{2}(1)), parts{2}(2:end)];
-                    end
+                parts = strsplit(modelId, '-');
+                if numel(parts) >= 4
+                    family = parts{2};
+                    version = [parts{3}, '.', parts{4}];
+                    shortName = [upper(family(1)), family(2:end), ' ', version];
+                elseif numel(parts) >= 2
+                    % Fallback: capitalize the family name
+                    shortName = [upper(parts{2}(1)), parts{2}(2:end)];
                 end
             catch
                 % Use default if settings can't be loaded

@@ -82,6 +82,9 @@ JUDGE_PROMPT_TEMPLATE = """You are an expert evaluator for a MATLAB/Simulink AI 
 ## Tools Used
 {tools_used}
 
+## Tool Execution Results
+{tool_results}
+
 ## Evaluation Criteria
 {criteria}
 
@@ -91,6 +94,7 @@ For each criterion, determine:
 - Brief reasoning for your assessment
 
 Be objective and precise. Focus on whether the response actually meets each criterion.
+When tool execution results are provided, verify actual MATLAB output values against numerical thresholds — don't just check whether the assistant claimed they were met.
 
 Respond with ONLY valid JSON in this exact format (no other text):
 {{
@@ -156,7 +160,8 @@ class ClaudeJudge:
         prompt: str,
         response: str,
         criteria: List[str],
-        tools_used: Optional[List[str]] = None
+        tools_used: Optional[List[str]] = None,
+        tool_results: Optional[List[Dict]] = None
     ) -> JudgmentResult:
         """Evaluate an agent response against criteria.
 
@@ -165,6 +170,8 @@ class ClaudeJudge:
             response: The agent's response text.
             criteria: List of evaluation criteria strings.
             tools_used: Optional list of tool names that were called.
+            tool_results: Optional list of tool execution result dicts
+                with 'text' and 'is_error' keys.
 
         Returns:
             JudgmentResult with scores and reasoning.
@@ -175,12 +182,16 @@ class ClaudeJudge:
         # Format tools used
         tools_text = ", ".join(tools_used) if tools_used else "None"
 
+        # Format tool execution results
+        tool_results_text = self._format_tool_results(tool_results)
+
         # Build the judge prompt
         judge_prompt = JUDGE_PROMPT_TEMPLATE.format(
             prompt=prompt,
             response=response,
             tools_used=tools_text,
-            criteria=criteria_text
+            criteria=criteria_text,
+            tool_results=tool_results_text,
         )
 
         try:
@@ -239,6 +250,32 @@ class ClaudeJudge:
                 criteria_scores=[],
                 suggestions=[]
             )
+
+    @staticmethod
+    def _format_tool_results(tool_results: Optional[List[Dict]]) -> str:
+        """Format tool execution results for the judge prompt.
+
+        Args:
+            tool_results: List of dicts with 'text' and 'is_error' keys,
+                or None if no results available (standalone mode).
+
+        Returns:
+            Formatted string for inclusion in the judge prompt.
+        """
+        if not tool_results:
+            return "No tool execution results available (standalone mode)"
+
+        parts = []
+        for i, result in enumerate(tool_results, 1):
+            text = result.get('text', '')
+            is_error = result.get('is_error', False)
+            # Truncate long results to keep the judge prompt manageable
+            if len(text) > 2000:
+                text = text[:2000] + "\n... [truncated]"
+            prefix = "[ERROR] " if is_error else ""
+            parts.append(f"### Result {i}\n{prefix}{text}")
+
+        return "\n\n".join(parts)
 
     def evaluate_tool_usage(
         self,

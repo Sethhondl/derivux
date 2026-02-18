@@ -132,6 +132,20 @@ classdef Logger < handle
             sessionId = obj.Config.SessionId;
         end
 
+        function setConversationDir(obj, convDir)
+            %SETCONVERSATIONDIR Redirect log output to a conversation directory
+            %   logger.setConversationDir('/path/to/logs/2026-02-10/a1b2c3d4')
+
+            arguments
+                obj
+                convDir (1,1) string
+            end
+
+            obj.Config.ConversationDir = convDir;
+            obj.Config.CachedLogFilePath = "";
+            obj.close();
+        end
+
         function enable(obj)
             %ENABLE Enable logging
             obj.Config.Enabled = true;

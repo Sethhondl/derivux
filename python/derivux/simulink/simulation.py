@@ -84,7 +84,9 @@ class SimulinkSimulateTool(Tool):
 
         # Ensure model is loaded
         try:
-            await ctx.engine.eval(f"load_system('{safe_model}');", timeout=30.0)
+            load_result = await ctx.engine.execute(f"load_system('{safe_model}');", capture_figures=False, timeout=60.0)
+            if not load_result.success:
+                return ToolResult.error(f"Failed to load model: {load_result.error}")
         except Exception as e:
             return ToolResult.error(f"Failed to load model: {e}")
 
@@ -114,13 +116,13 @@ class SimulinkSimulateTool(Tool):
                 safe_block = block_path.replace("'", "''")
                 safe_value = str(value).replace("'", "''")
 
-                await ctx.engine.eval(f"""
+                await ctx.engine.execute(f"""
                     try
                         set_param('{safe_block}', 'Value', '{safe_value}');
                     catch ME
                         warning(['Could not set parameter: ' ME.message]);
                     end
-                """, capture_output=False, timeout=5.0)
+                """, capture_figures=False, timeout=5.0)
 
         ctx.report_progress(30, 100, "Running simulation...")
 
@@ -133,7 +135,7 @@ class SimulinkSimulateTool(Tool):
             # Note: Proper signal logging configuration is complex
             # This is a simplified version
 
-        result = await ctx.engine.eval(f"""
+        exec_result = await ctx.engine.execute(f"""
             try
                 % Run simulation
                 tic;
@@ -207,9 +209,13 @@ class SimulinkSimulateTool(Tool):
                 catch
                 end
             end
-        """, timeout=300.0)  # 5 min timeout for simulation
+        """, capture_figures=False, timeout=300.0)  # 5 min timeout for simulation
 
         ctx.report_progress(100, 100, "Complete")
+
+        if not exec_result.success:
+            return ToolResult.error(exec_result.error)
+        result = exec_result.output
 
         if "Simulation Error:" in result:
             return ToolResult.error(result)
@@ -239,15 +245,15 @@ class SimulinkSimulateTool(Tool):
                 safe_block = block_path.replace("'", "''")
                 safe_value = str(value).replace("'", "''")
 
-                await ctx.engine.eval(f"""
+                await ctx.engine.execute(f"""
                     try
                         set_param('{safe_block}', 'Value', '{safe_value}');
                     catch
                     end
-                """, capture_output=False, timeout=5.0)
+                """, capture_figures=False, timeout=5.0)
 
             # Run this case
-            result = await ctx.engine.eval(f"""
+            exec_result = await ctx.engine.execute(f"""
                 try
                     tic;
                     out = sim('{model}', 'StopTime', '{stop_time}');
@@ -256,9 +262,10 @@ class SimulinkSimulateTool(Tool):
                 catch ME
                     disp(['Case {i+1}: FAILED - ' ME.message]);
                 end
-            """, timeout=120.0)
+            """, capture_figures=False, timeout=120.0)
 
-            results.append(f"Case {i+1}: {result.strip()}")
+            case_output = exec_result.output.strip() if exec_result.success else f"FAILED - {exec_result.error}"
+            results.append(f"Case {i+1}: {case_output}")
 
         ctx.report_progress(num_cases, num_cases, "Batch complete")
 
@@ -315,7 +322,7 @@ class SimulinkQuickSimTool(Tool):
 
         safe_model = model.replace("'", "''")
 
-        result = await ctx.engine.eval(f"""
+        exec_result = await ctx.engine.execute(f"""
             try
                 tic;
                 load_system('{safe_model}');
@@ -325,7 +332,11 @@ class SimulinkQuickSimTool(Tool):
             catch ME
                 disp(['FAILED: ' ME.message]);
             end
-        """, timeout=self.timeout)
+        """, capture_figures=False, timeout=self.timeout)
+
+        if not exec_result.success:
+            return ToolResult.error(exec_result.error)
+        result = exec_result.output
 
         if "FAILED:" in result:
             return ToolResult.error(result)

@@ -74,7 +74,7 @@ This is just markdown content without YAML frontmatter.
         assert agent.name == "no_front"
         assert agent.description == ""
         assert agent.mode == "subagent"
-        assert agent.system_prompt == content
+        assert agent.system_prompt == content.strip()
 
     def test_parse_file(self):
         """Test parsing from a file."""

@@ -60,8 +60,18 @@ var Settings = (function() {
      * Bind change handlers for all settings inputs
      */
     function bindChangeHandlers() {
-        // Model select
-        bindChange('model-select');
+        // Model select — custom handler to also update extended context state
+        var modelSelectEl = document.getElementById('model-select');
+        if (modelSelectEl) {
+            modelSelectEl.addEventListener('change', function() {
+                updateExtendedContextState(modelSelectEl.value);
+                applySettings();
+            });
+        }
+
+        // Extended context checkbox
+        bindChange('extended-context-checkbox');
+
         bindChange('theme-select');
         bindChange('headless-mode-checkbox');
         bindChange('logging-enabled-checkbox');
@@ -158,11 +168,24 @@ var Settings = (function() {
     function loadSettings(settings) {
         if (!settings) return;
 
+        // Rebuild model dropdown from registry if available
+        if (settings.availableModels && settings.availableModels.length > 0) {
+            State.set('models.available', settings.availableModels);
+            rebuildModelDropdown(settings.availableModels, settings.model);
+        }
+
         // Model
         var modelEl = document.getElementById('model-select');
         if (modelEl && settings.model) {
             modelEl.value = settings.model;
         }
+
+        // Extended context
+        var extCtxEl = document.getElementById('extended-context-checkbox');
+        if (extCtxEl) {
+            extCtxEl.checked = settings.extendedContext === true;
+        }
+        updateExtendedContextState(settings.model);
 
         // Theme
         var themeEl = document.getElementById('theme-select');
@@ -237,9 +260,10 @@ var Settings = (function() {
         var logSensitiveEl = document.getElementById('log-sensitive-checkbox');
         var autoExecEl = document.getElementById('auto-execute-checkbox');
         var bypassEl = document.getElementById('bypass-mode-checkbox');
+        var extCtxEl = document.getElementById('extended-context-checkbox');
 
         var settings = {
-            model: modelEl ? modelEl.value : 'claude-sonnet-4-5-20250514',
+            model: modelEl ? modelEl.value : 'claude-opus-4-6',
             theme: themeEl ? themeEl.value : 'dark',
             headlessMode: headlessEl ? headlessEl.checked : true,
             loggingEnabled: loggingEl ? loggingEl.checked : true,
@@ -247,7 +271,8 @@ var Settings = (function() {
             logSensitiveData: logSensitiveEl ? logSensitiveEl.checked : true,
             agent: State.get('agent.current', 'build'),
             autoExecute: autoExecEl ? autoExecEl.checked : false,
-            bypassMode: bypassEl ? bypassEl.checked : false
+            bypassMode: bypassEl ? bypassEl.checked : false,
+            extendedContext: extCtxEl ? extCtxEl.checked : false
         };
 
         // Apply theme immediately
@@ -277,6 +302,69 @@ var Settings = (function() {
         var banner = document.getElementById('bypass-warning');
         if (banner) {
             banner.style.display = State.get('agent.bypass') ? 'block' : 'none';
+        }
+    }
+
+    /**
+     * Rebuild the model dropdown from registry data
+     * @param {Array} models - List of model objects from Python registry
+     * @param {string} currentModel - Currently selected model ID
+     */
+    function rebuildModelDropdown(models, currentModel) {
+        var selectEl = document.getElementById('model-select');
+        if (!selectEl || !models || models.length === 0) return;
+
+        selectEl.innerHTML = '';
+        for (var i = 0; i < models.length; i++) {
+            var m = models[i];
+            var option = document.createElement('option');
+            option.value = m.id;
+            option.textContent = m.displayName + (m.isRecommended ? ' (Recommended)' : '');
+            selectEl.appendChild(option);
+        }
+
+        if (currentModel) {
+            selectEl.value = currentModel;
+        }
+    }
+
+    /**
+     * Update extended context checkbox state based on model support
+     * @param {string} modelId - Currently selected model ID
+     */
+    function updateExtendedContextState(modelId) {
+        var checkboxEl = document.getElementById('extended-context-checkbox');
+        var hintEl = document.getElementById('extended-context-hint');
+        if (!checkboxEl) return;
+
+        var models = State.get('models.available', []);
+        var supported = false;
+
+        for (var i = 0; i < models.length; i++) {
+            if (models[i].id === modelId && models[i].supportsExtendedContext) {
+                supported = true;
+                break;
+            }
+        }
+
+        // If we have no registry data, infer from model ID
+        if (models.length === 0 && modelId) {
+            supported = modelId.indexOf('haiku') === -1;
+        }
+
+        checkboxEl.disabled = !supported;
+        if (!supported) {
+            checkboxEl.checked = false;
+        }
+
+        if (hintEl) {
+            if (supported) {
+                hintEl.textContent = 'Enables 1M token context window. Available for Opus 4.6 and Sonnet 4.5.';
+                hintEl.classList.remove('settings-hint-disabled');
+            } else {
+                hintEl.textContent = 'Extended context is not available for this model.';
+                hintEl.classList.add('settings-hint-disabled');
+            }
         }
     }
 

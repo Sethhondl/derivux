@@ -141,6 +141,7 @@ class StructuredLogger:
         self._max_files: int = 10
         self._write_count: int = 0
         self._console_output: bool = False
+        self._conversation_dir: Optional[Path] = None
 
     def _generate_session_id(self) -> str:
         """Generate unique session identifier."""
@@ -202,6 +203,23 @@ class StructuredLogger:
             else:
                 self._log_directory = None
             self._close_file()
+
+    def set_conversation_dir(self, conversation_dir: str) -> None:
+        """Redirect log output to a conversation directory."""
+        with self._lock:
+            self._conversation_dir = Path(conversation_dir)
+            self._conversation_dir.mkdir(parents=True, exist_ok=True)
+            self._close_file()
+
+    def clear_conversation_dir(self) -> None:
+        """Revert to default log path (bootstrap location)."""
+        with self._lock:
+            self._conversation_dir = None
+            self._close_file()
+
+    def get_conversation_dir(self) -> Optional[str]:
+        """Return current conversation directory, or None."""
+        return str(self._conversation_dir) if self._conversation_dir else None
 
     def set_console_output(self, enabled: bool) -> None:
         """Enable/disable console output."""
@@ -626,6 +644,10 @@ class StructuredLogger:
 
     def _get_log_path(self) -> Path:
         """Get path to log file."""
+        if self._conversation_dir:
+            self._conversation_dir.mkdir(parents=True, exist_ok=True)
+            return self._conversation_dir / "derivux.log"
+
         if self._log_directory:
             log_dir = self._log_directory
         else:
@@ -735,3 +757,13 @@ def configure_logger(
         max_files=max_files,
         session_id=session_id,
     )
+
+
+def set_conversation_dir(conversation_dir: str) -> None:
+    """Redirect the global logger to a conversation directory."""
+    get_logger().set_conversation_dir(conversation_dir)
+
+
+def clear_conversation_dir() -> None:
+    """Revert the global logger to the bootstrap log path."""
+    get_logger().clear_conversation_dir()

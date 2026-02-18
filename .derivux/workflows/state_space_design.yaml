@@ -1,0 +1,267 @@
+# State-Space Controller Design Workflow
+# Modern control system design with nonlinear verification
+#
+# This workflow guides engineers through designing state-space controllers
+# (full-state feedback + integrator + observer) with mandatory nonlinear
+# plant verification. It encodes lessons learned from the ME 5281 final
+# exam scorecard where the agent scored 65-73% vs a 100% baseline due to:
+# 1. Missing Ki scaling for far-from-equilibrium ICs
+# 2. Textbook-fast observer poles failing on nonlinear plants
+# 3. No nonlinear sim verification in final deliverables
+
+name: State-Space Controller Design
+description: >
+  Design a state-space controller with full-state feedback, integrator
+  augmentation, and observer. Includes mandatory nonlinear simulation
+  verification and heuristics for nonlinear plant robustness.
+
+trigger_phrases:
+  - "state space design"
+  - "state-space design"
+  - "state space controller"
+  - "state-space controller"
+  - "full state feedback"
+  - "full-state feedback"
+  - "observer design"
+  - "design observer"
+  - "FSF design"
+  - "pole placement design"
+  - "modern control design"
+  - "LQR design"
+  - "design LQR"
+
+agent: controls
+
+workflow:
+  - step: plant_analysis
+    description: Analyze the plant model — linearize, find equilibrium, check properties
+    question_group:
+      text: What is your plant model format?
+      header: Plant Model
+      options:
+        - id: nonlinear_ode
+          label: Nonlinear ODEs
+          description: State equations with nonlinear dynamics (requires linearization)
+        - id: ss_linear
+          label: Already linearized (A, B, C, D)
+          description: Linear state-space model ready for design
+        - id: simulink
+          label: Simulink model
+          description: Plant modeled in Simulink (may need linearization)
+        - id: transfer_function
+          label: Transfer function
+          description: Convert to state-space for modern design
+    prompts:
+      - "Ask the user for performance specifications: settling time, overshoot limit, SSE requirement"
+      - "Store specs in workflow context for checkpoint validation in later steps"
+      - "Compute equilibrium point(s) if the plant is nonlinear"
+      - "Linearize around the operating point using Jacobians"
+      - "Check controllability (rank of [B, AB, A^2B, ...]) and observability"
+      - "Assess open-loop stability (eigenvalues of A)"
+      - "Note the distance between initial conditions and equilibrium"
+    auto_actions:
+      - "Compute A, B, C, D matrices (linearize if nonlinear)"
+      - "Evaluate controllability and observability matrices"
+      - "Compute open-loop eigenvalues"
+      - "Record equilibrium point and IC-to-equilibrium distance"
+    checkpoints:
+      - check: controllable
+        description: System must be controllable for state feedback design
+      - check: observable
+        description: System must be observable for observer design
+    outputs:
+      - "A, B, C, D matrices"
+      - "Equilibrium point values"
+      - "Controllability and observability confirmation"
+      - "Open-loop eigenvalues and stability assessment"
+
+  - step: fsf_design
+    description: Design full-state feedback gain K using pole placement or LQR
+    question_group:
+      text: Which design method should we use for state feedback?
+      header: Design Method
+      options:
+        - id: pole_placement
+          label: Pole placement (Recommended)
+          description: Direct pole assignment using place() or acker()
+        - id: lqr
+          label: LQR (optimal)
+          description: Linear quadratic regulator with Q, R weight tuning
+        - id: both
+          label: Compare both
+          description: Design with both methods and compare results
+    prompts:
+      - "Select desired closed-loop pole locations based on settling time and overshoot specs"
+      - "Compute state feedback gain K"
+      - "Verify closed-loop eigenvalues match desired poles"
+    auto_actions:
+      - "Design K using place(A, B, desired_poles) or lqr(A, B, Q, R)"
+      - "Compute closed-loop eigenvalues: eig(A - B*K)"
+      - "Simulate linear step response as sanity check"
+    checkpoints:
+      - check: closed_loop_stable
+        description: All closed-loop poles must be in left half plane
+    outputs:
+      - "State feedback gain K"
+      - "Closed-loop pole locations"
+      - "Linear step response metrics"
+
+  - step: integrator_augmentation
+    description: Add integral action for zero steady-state error
+    prompts:
+      - "Augment the system: A_aug = [A, 0; -C, 0], B_aug = [B; 0]"
+      - "Design augmented gain [K, Ki] using pole placement on (A_aug, B_aug)"
+      - "CRITICAL: Check integrator windup risk — if |Ki| > 100 and ICs are far from equilibrium, scale Ki by 0.001-0.01"
+      - "Verify zero SSE on the linear model"
+    auto_actions:
+      - "Form augmented system matrices"
+      - "Compute [K, Ki] via place(A_aug, B_aug, aug_poles)"
+      - "Check Ki magnitude vs IC-equilibrium distance for windup risk"
+      - "If windup risk is high, recommend Ki scaling factor"
+      - "Simulate linear step response to verify zero SSE"
+    checkpoints:
+      - check: augmented_stable
+        description: Augmented system closed-loop must be stable
+      - check: zero_sse_linear
+        description: Linear simulation shows zero steady-state error
+    outputs:
+      - "Augmented gains K and Ki"
+      - "Ki scaling recommendation (if applicable)"
+      - "Linear step response with zero SSE verification"
+
+  - step: nonlinear_verification_fsf
+    description: MANDATORY — Verify FSF+Integrator on the full nonlinear plant using controls_validate
+    prompts:
+      - "Build Simulink model with nonlinear plant dynamics and FSF+Integrator controller"
+      - "Use actual initial conditions (which may be far from equilibrium)"
+      - "Run sim() and extract settling time, overshoot, SSE"
+      - "MANDATORY: Call controls_validate with measured metrics and user's specs"
+      - "If controls_validate returns FAIL, iterate: adjust poles, scale Ki, or add anti-windup"
+      - "Do NOT proceed until controls_validate returns overall PASS"
+    auto_actions:
+      - "Run nonlinear Simulink simulation with sim()"
+      - "Extract metrics: S = stepinfo(y, t)"
+      - "Call controls_validate with all measured metrics and spec thresholds"
+      - "Plot nonlinear response with spec annotations"
+      - "If FAIL: adjust gains per remediation suggestions and re-simulate (up to 3 iterations)"
+    checkpoints:
+      - check: nonlinear_settling_time
+        threshold: null
+        description: Nonlinear settling time must meet user's specification
+      - check: nonlinear_overshoot
+        threshold: null
+        unit: "%"
+        comparison: "<="
+        description: Nonlinear overshoot must meet user's specification
+      - check: nonlinear_sse
+        threshold: null
+        unit: "%"
+        comparison: "<="
+        description: Nonlinear SSE must meet user's specification
+      - check: simulation_ran
+        description: sim() must execute successfully (not commented out)
+      - check: controls_validate_called
+        description: controls_validate tool must be called with measured metrics
+    outputs:
+      - "Nonlinear step response plot with annotations"
+      - "Performance metrics table (Ts, OS%, SSE)"
+      - "controls_validate output showing PASS/WARN/FAIL per check"
+
+  - step: observer_design
+    description: Design Luenberger observer with conservative poles for nonlinear plants
+    question_group:
+      text: How should we select observer pole speed?
+      header: Observer Strategy
+      options:
+        - id: conservative
+          label: Conservative (Recommended for nonlinear plants)
+          description: Observer poles at or slower than controller poles — robust to model mismatch
+        - id: moderate
+          label: Moderate (2-3x controller)
+          description: Moderately faster — balance speed and robustness
+        - id: textbook
+          label: Textbook (3-5x controller)
+          description: Standard fast observer — best for well-modeled linear plants
+    prompts:
+      - "IMPORTANT: Reuse K and Ki from the FSF design — separation principle guarantees correctness"
+      - "For nonlinear plants: start with observer poles SLOWER than controller poles"
+      - "Compute observer gain L = place(A', C', obs_poles)'"
+      - "Verify observer error dynamics are stable"
+    auto_actions:
+      - "Reuse K, Ki from step 3 (DO NOT redesign)"
+      - "Select observer poles based on chosen strategy"
+      - "Compute L = place(A', C', obs_poles)'"
+      - "Verify eig(A - L*C) matches desired observer poles"
+    checkpoints:
+      - check: observer_stable
+        description: All observer poles must be in left half plane
+      - check: gains_reused
+        description: K and Ki must match FSF design (separation principle)
+    outputs:
+      - "Observer gain L"
+      - "Observer pole locations"
+      - "Confirmation that K, Ki are unchanged from FSF design"
+
+  - step: combined_verification
+    description: MANDATORY — Verify combined controller+observer on nonlinear plant using controls_validate
+    prompts:
+      - "Build Simulink model with FSF+Integrator using estimated states from observer"
+      - "Use actual initial conditions and zero initial observer estimates"
+      - "Run sim() and compare to FSF-only results"
+      - "MANDATORY: Call controls_validate with measured metrics, observer_poles, and controller_poles"
+      - "If performance degrades significantly, slow down observer poles and retry"
+    auto_actions:
+      - "Build/modify Simulink model for output feedback (controller + observer)"
+      - "Run nonlinear simulation with sim()"
+      - "Extract metrics and compare to FSF-only baseline"
+      - "Call controls_validate with all metrics including observer_poles and controller_poles"
+      - "Plot: true states, estimated states, and estimation error"
+    checkpoints:
+      - check: combined_settling_time
+        description: Combined settling time should not degrade more than 50% from FSF-only
+      - check: combined_overshoot
+        threshold: null
+        unit: "%"
+        comparison: "<="
+        description: Combined overshoot must meet user's specification
+      - check: observer_converges
+        description: Estimation error must converge to near-zero
+      - check: controls_validate_called
+        description: controls_validate tool must be called with measured metrics
+    outputs:
+      - "Combined controller+observer nonlinear response plot"
+      - "State estimation error plot"
+      - "Performance comparison table (FSF-only vs combined)"
+
+  - step: disturbance_analysis
+    description: Test disturbance rejection performance
+    question_group:
+      text: What types of disturbances should we test?
+      header: Disturbances
+      options:
+        - id: parameter
+          label: Parameter variations
+          description: Test sensitivity to plant parameter changes
+        - id: input_disturbance
+          label: Input disturbances
+          description: Disturbances entering through the control channel
+        - id: output_disturbance
+          label: Output/load disturbances
+          description: Disturbances acting on the plant output
+        - id: all
+          label: Test all
+          description: Comprehensive disturbance analysis
+    prompts:
+      - "Simulate each disturbance scenario on the nonlinear plant"
+      - "Verify zero SSE for step disturbances (integrator should reject them)"
+      - "Compare controller architectures if classical was also designed"
+      - "Provide physical interpretation of results"
+    auto_actions:
+      - "Configure disturbance scenarios in Simulink model"
+      - "Run simulations for each disturbance"
+      - "Extract settling time and SSE for each case"
+      - "Generate comparison plots with annotations"
+    outputs:
+      - "Disturbance response plots for each scenario"
+      - "Settling time and SSE for each disturbance"
+      - "Controller recommendation with justification"

@@ -13,6 +13,7 @@ Key design principles:
 """
 
 import atexit
+import base64
 import json
 import os
 import re
@@ -39,6 +40,11 @@ class SessionError(Exception):
     falling back silently.
     """
     pass
+
+
+# Safety cap to prevent unbounded image accumulation during long streaming sessions.
+# When exceeded, oldest image refs are dropped (images remain on disk for later retrieval).
+MAX_PENDING_IMAGES = 50
 
 
 # =============================================================================
@@ -432,27 +438,35 @@ class Session:
 
     def add_pending_image(
         self,
-        data: str,
+        image_id: str,
+        file_path: str,
         media_type: str = "image/png",
         caption: str = "",
         alt_text: str = "",
         source_tool: str = ""
     ) -> None:
-        """Add an image to be included when streaming finalizes.
+        """Add a lightweight image reference to be included when streaming finalizes.
 
-        Images are queued during streaming and attached to the final
-        assistant message when finalize_stream() is called. This ensures
-        they persist across tab switches and page refreshes.
+        Images are saved to disk and stored in ImageStore by the caller
+        (SessionState). Only the reference metadata is kept here to avoid
+        accumulating tens of MB of base64 data in memory.
 
         Args:
-            data: Base64-encoded image data
+            image_id: Unique image ID (from ImageStore)
+            file_path: Path to saved PNG on disk
             media_type: MIME type (e.g., 'image/png')
             caption: Figure caption for display below the image
             alt_text: Accessibility text for screen readers
             source_tool: Origin tool ('matlab_execute' or 'simulink_capture')
         """
+        # Enforce safety cap — drop oldest ref when at limit
+        if len(self.pending_images) >= MAX_PENDING_IMAGES:
+            self.pending_images.pop(0)
+            # Image stays on disk; log happens at the SessionState level
+
         self.pending_images.append({
-            "data": data,
+            "id": image_id,
+            "file_path": file_path,
             "media_type": media_type,
             "caption": caption,
             "alt_text": alt_text,
@@ -487,15 +501,17 @@ class Session:
             )
             message.content.append(block)
 
-        # Add any pending images from streaming
+        # Add any pending images from streaming (lightweight refs, no base64)
         for img in self.pending_images:
             block = ContentBlock.image(
-                data=img.get("data", ""),
+                file_path=img.get("file_path", ""),
                 media_type=img.get("media_type", "image/png"),
                 caption=img.get("caption"),
                 alt_text=img.get("alt_text"),
                 source_tool=img.get("source_tool")
             )
+            # Attach the image ID so JS can lazy-load via getImageById
+            block.data["id"] = img.get("id", "")
             message.content.append(block)
 
         self.messages.append(message)
@@ -629,13 +645,23 @@ class SessionState:
     # Persist every N chunks during streaming
     STREAM_PERSIST_INTERVAL = 10
 
-    def __init__(self, persist_dir: Optional[str] = None):
-        """Initialize the session state manager."""
+    def __init__(
+        self,
+        persist_dir: Optional[str] = None,
+        conversation_logger: Optional[Any] = None,
+    ):
+        """Initialize the session state manager.
+
+        Args:
+            persist_dir: Directory for session persistence files.
+            conversation_logger: Optional ConversationLogger for Markdown transcripts.
+        """
         self._logger = get_logger()
         self._sessions: Dict[str, Session] = {}
         self._tabs: Dict[str, Tab] = {}
         self._active_tab_id: Optional[str] = None
         self._next_tab_number: int = 1
+        self._conversation_logger = conversation_logger
 
         # Set up persistence directory
         if persist_dir:
@@ -698,6 +724,10 @@ class SessionState:
         self._active_tab_id = tab.tab_id
 
         self._persist()
+
+        # Eagerly create conversation directory for this tab
+        if self._conversation_logger:
+            self._conversation_logger.ensure_conversation_dir(session.session_id, label)
 
         self._logger.info("SessionState", "tab_created", {
             "tab_id": tab.tab_id,
@@ -782,6 +812,13 @@ class SessionState:
 
         session = self._get_session(to_tab_id)
 
+        # Redirect structured logger to the switched-to conversation directory
+        if self._conversation_logger:
+            conv_dir = self._conversation_logger.get_conversation_dir(session.session_id)
+            if conv_dir:
+                from ..logger import get_logger as _get_logger
+                _get_logger().set_conversation_dir(conv_dir)
+
         self._logger.info("SessionState", "tab_switched", {
             "from_tab_id": old_tab_id,
             "to_tab_id": to_tab_id,
@@ -850,6 +887,14 @@ class SessionState:
         session.add_message(message)
         self._persist()
 
+        if self._conversation_logger:
+            tab = self._tabs.get(tab_id)
+            self._conversation_logger.log_message(
+                session_id=session.session_id,
+                tab_label=tab.label if tab else "Unknown",
+                message=message,
+            )
+
         self._logger.info("SessionState", "message_added", {
             "tab_id": tab_id,
             "message_id": message.id,
@@ -862,6 +907,10 @@ class SessionState:
     def clear_messages(self, tab_id: str) -> None:
         """Clear all messages from a tab's session."""
         session = self._get_session(tab_id)
+
+        if self._conversation_logger:
+            self._conversation_logger.log_cleared(session.session_id)
+
         session.messages = []
         session.is_streaming = False
         session.current_stream_text = ""
@@ -917,6 +966,13 @@ class SessionState:
             tab.status = TabStatus.READY
 
         self._persist()
+
+        if self._conversation_logger:
+            self._conversation_logger.log_message(
+                session_id=session.session_id,
+                tab_label=tab.label if tab else "Unknown",
+                message=message,
+            )
 
         self._logger.info("SessionState", "streaming_finalized", {
             "tab_id": tab_id,
@@ -987,9 +1043,10 @@ class SessionState:
     ) -> bool:
         """Add an image to the current streaming message for persistence.
 
-        Images sent to JavaScript during streaming are ephemeral. This method
-        queues them to be attached to the assistant message when streaming
-        finalizes, ensuring they persist across tab switches and page refreshes.
+        Decodes the base64 data, stores it in ImageStore for fast in-memory
+        access, saves raw bytes to disk for durability, and queues only a
+        lightweight reference (~200 bytes) on the Session — instead of the
+        full ~1.5MB base64 string.
 
         Args:
             tab_id: Tab ID for the streaming session
@@ -1010,8 +1067,40 @@ class SessionState:
             })
             return False
 
+        # Decode base64 → raw bytes (frees the 33%-larger base64 string)
+        try:
+            img_bytes = base64.b64decode(data)
+        except Exception as e:
+            self._logger.warn("SessionState", "image_decode_error", {
+                "tab_id": tab_id,
+                "error": str(e),
+            })
+            return False
+
+        # Store in ImageStore for fast in-memory retrieval
+        from ..media import get_image_store
+        store = get_image_store()
+        ref = store.store(
+            data=img_bytes,
+            media_type=media_type,
+            caption=caption,
+            alt_text=alt_text,
+            source_tool=source_tool,
+        )
+
+        # Save to disk for durability (survives ImageStore TTL/pruning)
+        file_path = self._save_image_to_disk(
+            session_id=session.session_id,
+            image_id=ref.id,
+            img_bytes=img_bytes,
+            media_type=media_type,
+        )
+
+        # Queue only the lightweight ref on the Session (~200 bytes)
+        was_capped = len(session.pending_images) >= MAX_PENDING_IMAGES
         session.add_pending_image(
-            data=data,
+            image_id=ref.id,
+            file_path=file_path,
             media_type=media_type,
             caption=caption,
             alt_text=alt_text,
@@ -1020,13 +1109,44 @@ class SessionState:
 
         self._logger.info("SessionState", "image_queued", {
             "tab_id": tab_id,
+            "image_id": ref.id,
             "media_type": media_type,
+            "size_bytes": len(img_bytes),
+            "file_path": file_path,
             "has_caption": bool(caption),
             "source_tool": source_tool,
             "pending_count": len(session.pending_images),
+            "was_capped": was_capped,
         })
 
         return True
+
+    def _save_image_to_disk(
+        self,
+        session_id: str,
+        image_id: str,
+        img_bytes: bytes,
+        media_type: str,
+    ) -> str:
+        """Save raw image bytes to disk under session_assets/{session_id}/.
+
+        Args:
+            session_id: Session ID for directory isolation
+            image_id: Unique image ID for filename
+            img_bytes: Raw PNG/JPEG bytes
+            media_type: MIME type to determine file extension
+
+        Returns:
+            Absolute path to the saved file
+        """
+        ext = ".png" if "png" in media_type else ".jpg"
+        session_dir = self._assets_dir / session_id
+        session_dir.mkdir(parents=True, exist_ok=True)
+
+        file_path = session_dir / f"{image_id}{ext}"
+        file_path.write_bytes(img_bytes)
+
+        return str(file_path)
 
     # =========================================================================
     # Question Groups
@@ -1476,6 +1596,16 @@ class SessionState:
         self._logger.warn("SessionState", "session_not_found", {
             "session_id": session_id,
         })
+        return None
+
+    def get_conversation_dir(self, tab_id: str) -> Optional[str]:
+        """Return conversation log directory for a tab."""
+        try:
+            session = self._get_session(tab_id)
+        except SessionError:
+            return None
+        if self._conversation_logger:
+            return self._conversation_logger.get_conversation_dir(session.session_id)
         return None
 
 

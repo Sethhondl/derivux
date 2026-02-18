@@ -85,6 +85,7 @@ classdef SimulinkLayoutEngine < handle
             startTime = tic;
 
             obj.extractGraph();
+            obj.autoSizeBlocks();
             obj.assignLayers();
             obj.minimizeCrossings();
             obj.assignCoordinates(options.Spacing);
@@ -228,6 +229,28 @@ classdef SimulinkLayoutEngine < handle
 
             obj.Logger.debug('SimulinkLayoutEngine', 'graph_extracted', ...
                 struct('blocks', length(obj.Blocks), 'edges', length(obj.Edges)));
+        end
+
+        %% Phase 1b: Auto-Size Blocks
+
+        function autoSizeBlocks(obj)
+            %AUTOSIZEBLOCKS Ensure blocks are wide enough to display their name text
+            %
+            %   Estimates required width from block name length using a
+            %   character-width heuristic (8px per char + 20px padding).
+
+            for i = 1:length(obj.Blocks)
+                block = obj.Blocks{i};
+                nameLen = length(block.name);
+                requiredWidth = max(nameLen * 8 + 20, obj.MIN_BLOCK_WIDTH);
+                if requiredWidth > block.width
+                    block.width = requiredWidth;
+                    obj.Blocks{i} = block;
+                end
+            end
+
+            obj.Logger.debug('SimulinkLayoutEngine', 'blocks_auto_sized', ...
+                struct('count', length(obj.Blocks)));
         end
 
         %% Phase 2: Layer Assignment

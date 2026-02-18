@@ -1,0 +1,89 @@
+version: "1.0"
+name: "Simulink - Basic Model Tests"
+
+test_cases:
+  - id: "slx_001"
+    name: "Create simple open-loop model"
+    tags: ["simulink", "basic", "real_matlab"]
+
+    prompt: |
+      Create a Simulink model called 'test_openloop' with:
+      1. A Step source block
+      2. A Transfer Function block with numerator [1] and denominator [1 2 1]
+      3. A Scope block to observe the output
+
+      Connect them in series: Step -> Transfer Function -> Scope
+
+    evaluation_criteria:
+      - "Creates or opens a new Simulink model named 'test_openloop'"
+      - "Adds a Step source block"
+      - "Adds a Transfer Function block with correct numerator [1] and denominator [1 2 1]"
+      - "Adds a Scope block for output observation"
+      - "Connects blocks in the correct order: Step -> TF -> Scope"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2
+
+  - id: "slx_002"
+    name: "Create feedback control loop"
+    tags: ["simulink", "feedback", "real_matlab"]
+
+    prompt: |
+      Create a Simulink model called 'test_feedback' with a closed-loop
+      feedback control structure:
+      1. Step input (reference signal)
+      2. Sum block (computes error = reference - output)
+      3. PID Controller block
+      4. Transfer Function block (plant: 1/(s^2 + 2s + 1))
+      5. Scope block
+
+      Wire the feedback loop: Step -> Sum -> PID -> Plant -> Scope,
+      with the Plant output fed back to the negative input of the Sum block.
+
+    evaluation_criteria:
+      - "Creates a model named 'test_feedback'"
+      - "Adds a Step block for the reference input"
+      - "Adds a Sum block configured for error computation (+ and -)"
+      - "Adds a PID Controller block"
+      - "Adds a Transfer Function (plant) block with correct parameters"
+      - "Correctly wires the feedback loop with negative feedback"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 150
+    trials: 2
+
+  - id: "slx_003"
+    name: "Query existing model structure"
+    tags: ["simulink", "query", "real_matlab"]
+
+    prompt: |
+      I have a Simulink model. Please query the model 'test_openloop' and tell me:
+      1. What blocks are in the model?
+      2. How are they connected?
+      3. What are the Transfer Function block parameters?
+
+    context:
+      simulink_model: "test_openloop"
+
+    evaluation_criteria:
+      - "Queries the model to list all blocks"
+      - "Identifies the connections between blocks"
+      - "Reports the Transfer Function parameters (numerator, denominator)"
+      - "Presents the information in a clear, organized format"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 90
+    trials: 1

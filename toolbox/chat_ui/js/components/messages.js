@@ -269,6 +269,7 @@ var Messages = (function() {
         State.set('chat.isStreaming', true);
         State.set('chat.streamContent', '');
         State.set('chat.streamImages', []);
+        State.set('chat.streamImageSplitPoint', 0);  // Ensure clean state for new stream
 
         startStreaming();
     }
@@ -313,6 +314,7 @@ var Messages = (function() {
         State.set('chat.isStreaming', false);
         State.set('chat.streamContent', '');
         State.set('chat.streamImages', []);
+        State.set('chat.streamImageSplitPoint', 0);  // Clear split point for next stream
     }
 
     /**
@@ -490,9 +492,15 @@ var Messages = (function() {
         if (!textDiv) return;
 
         try {
+            // Check if we're past an image split point
+            // When an image is inserted, the content before it is already rendered in the previous textDiv
+            // We only want to render content AFTER the split point in the current textDiv
+            var splitPoint = State.get('chat.streamImageSplitPoint', 0);
+            var textToRender = splitPoint > 0 ? fullText.substring(splitPoint) : fullText;
+
             // Use incremental parser for better performance
             // Falls back to full re-parse for complex content (code blocks, tool markers)
-            var result = Markdown.appendStreamingIncremental(fullText, chunk);
+            var result = Markdown.appendStreamingIncremental(textToRender, chunk);
 
             if (result.mode === 'pending-only') {
                 // Only the pending line changed - update just that part
@@ -518,11 +526,12 @@ var Messages = (function() {
 
     /**
      * Finalize the streaming message
+     * Handles multiple text divs that may exist when images were inserted inline
      */
     function finalizeStreaming() {
         var messageDiv = document.getElementById('streaming-message');
         var contentDiv = document.getElementById('streaming-content');
-        var textDiv = document.getElementById('streaming-text');
+        var activeTextDiv = document.getElementById('streaming-text');
 
         if (!messageDiv) return;
 
@@ -531,20 +540,30 @@ var Messages = (function() {
             messageDiv.removeAttribute('id');
             if (contentDiv) contentDiv.removeAttribute('id');
 
-            if (textDiv) {
+            // Process ALL streaming-text divs (there may be multiple if images were inserted)
+            var allTextDivs = contentDiv ? contentDiv.querySelectorAll('.streaming-text') : [];
+            for (var i = 0; i < allTextDivs.length; i++) {
+                var textDiv = allTextDivs[i];
                 textDiv.removeAttribute('id');
 
-                // Remove cursor
+                // Remove cursor from each text div
                 var cursor = textDiv.querySelector('.streaming-cursor');
                 if (cursor) cursor.remove();
 
-                // Use raw accumulated text from State (preserves markdown structure)
-                // textContent loses markdown syntax that was already converted to HTML during streaming
-                // Fallback to textContent if state is unavailable
-                var currentText = State.get('chat.streamContent', '') || textDiv.textContent || '';
-                var cleanText = stripOptionsMarkup(currentText);
-                // Tool markers get simple styling, prose gets full markdown
-                textDiv.innerHTML = safeMarkdownParse(cleanText, Markdown.parseHybrid);
+                // Remove empty text divs (created after last image but never filled)
+                if (!textDiv.textContent.trim() && !textDiv.querySelector('img')) {
+                    textDiv.remove();
+                    continue;
+                }
+
+                // Clean up options markup in each text div's HTML
+                // We preserve the existing HTML structure rather than re-parsing from raw text,
+                // which allows inline images to maintain their position
+                var currentHtml = textDiv.innerHTML;
+                var cleanHtml = stripOptionsMarkup(currentHtml);
+                if (cleanHtml !== currentHtml) {
+                    textDiv.innerHTML = cleanHtml;
+                }
             }
 
             // Process code blocks
@@ -658,6 +677,8 @@ var Messages = (function() {
 
     /**
      * Append image to streaming message
+     * Creates a new text container after the image to allow proper inline positioning.
+     * This splits the text flow: [text before image] → [image] → [text after image]
      * @param {Object} imageData - Image data with type, media_type, data, caption, alt_text, source_tool
      */
     function appendImageToStreaming(imageData) {
@@ -666,7 +687,33 @@ var Messages = (function() {
 
         if (!contentDiv) return;
 
-        renderImageToContainer(imageData, contentDiv, textDiv);
+        // Record the current content length as the split point
+        // This tells appendToStreaming() to only render content AFTER this point
+        // in the new text div, preventing duplication of pre-image content
+        var currentContent = State.get('chat.streamContent', '');
+        State.set('chat.streamImageSplitPoint', currentContent.length);
+
+        // Finalize the current text div (text before the image)
+        if (textDiv) {
+            textDiv.removeAttribute('id');
+            // Remove cursor from old text div
+            var cursor = textDiv.querySelector('.streaming-cursor');
+            if (cursor) cursor.remove();
+        }
+
+        // Append the image
+        renderImageToContainer(imageData, contentDiv, null);
+
+        // Create a new text div for content that follows the image
+        var newTextDiv = document.createElement('div');
+        newTextDiv.className = 'streaming-text';
+        newTextDiv.id = 'streaming-text';
+        // Add cursor to new text div
+        var newCursor = document.createElement('span');
+        newCursor.className = 'streaming-cursor';
+        newTextDiv.appendChild(newCursor);
+        contentDiv.appendChild(newTextDiv);
+
         scrollToBottom();
     }
 

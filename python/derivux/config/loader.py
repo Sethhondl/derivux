@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .models import DEFAULT_MODEL_ID, migrate_model_id
+
 
 @dataclass
 class DerivuxConfig:
@@ -31,13 +33,17 @@ class DerivuxConfig:
         agents_dir: Directory containing agent markdown files
         log_level: Logging level
         log_directory: Directory for log files
+        figure_resolution: Default DPI for MATLAB figure capture (72-600)
     """
-    model: str = "claude-sonnet-4-5"
+    model: str = DEFAULT_MODEL_ID
     primary_agent: str = "build"
     permissions: Dict[str, str] = field(default_factory=dict)
     agents_dir: str = ".derivux/agents"
     log_level: str = "INFO"
     log_directory: Optional[str] = None
+    figure_resolution: int = 300
+    conversation_log_enabled: bool = True
+    conversation_log_directory: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -48,6 +54,9 @@ class DerivuxConfig:
             "agents_dir": self.agents_dir,
             "log_level": self.log_level,
             "log_directory": self.log_directory,
+            "figure_resolution": self.figure_resolution,
+            "conversation_log_enabled": self.conversation_log_enabled,
+            "conversation_log_directory": self.conversation_log_directory,
         }
 
 
@@ -57,7 +66,7 @@ class ConfigLoader:
     Example:
         loader = ConfigLoader(project_root="/path/to/project")
         config = loader.load()
-        print(config.model)  # claude-sonnet-4-5
+        print(config.model)  # claude-opus-4-6
     """
 
     def __init__(
@@ -99,14 +108,22 @@ class ConfigLoader:
         # 3. Apply environment variables
         config_dict = self._apply_env_vars(config_dict)
 
-        # 4. Create config object with defaults
+        # 4. Migrate legacy model IDs to current canonical form
+        config_dict["model"] = migrate_model_id(
+            config_dict.get("model", DEFAULT_MODEL_ID)
+        )
+
+        # 5. Create config object with defaults
         return DerivuxConfig(
-            model=config_dict.get("model", "claude-sonnet-4-5"),
+            model=config_dict.get("model", DEFAULT_MODEL_ID),
             primary_agent=config_dict.get("primary_agent", "build"),
             permissions=config_dict.get("permissions", {}),
             agents_dir=config_dict.get("agents_dir", ".derivux/agents"),
             log_level=config_dict.get("log_level", "INFO"),
             log_directory=config_dict.get("log_directory"),
+            figure_resolution=int(config_dict.get("figure_resolution", 300)),
+            conversation_log_enabled=config_dict.get("conversation_log_enabled", True),
+            conversation_log_directory=config_dict.get("conversation_log_directory"),
         )
 
     def _load_json(self, path: Path) -> Dict[str, Any]:
@@ -169,12 +186,26 @@ class ConfigLoader:
             "DERIVUX_LOG_LEVEL": "log_level",
             "DERIVUX_LOG_DIRECTORY": "log_directory",
             "DERIVUX_AGENTS_DIR": "agents_dir",
+            "DERIVUX_CONVERSATION_LOG_DIR": "conversation_log_directory",
         }
 
         for env_var, config_key in env_mappings.items():
             value = os.environ.get(env_var)
             if value is not None:
                 config[config_key] = value
+
+        # Handle integer env vars separately
+        figure_res = os.environ.get("DERIVUX_FIGURE_RESOLUTION")
+        if figure_res is not None:
+            try:
+                config["figure_resolution"] = int(figure_res)
+            except ValueError:
+                pass  # Keep existing value if invalid
+
+        # Handle boolean env vars
+        conv_log = os.environ.get("DERIVUX_CONVERSATION_LOG")
+        if conv_log is not None:
+            config["conversation_log_enabled"] = conv_log not in ("0", "false", "no")
 
         return config
 

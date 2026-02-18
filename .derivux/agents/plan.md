@@ -32,7 +32,7 @@ Focus on understanding the problem deeply before implementation begins:
 ## Available Tools (Read-Only)
 
 - **matlab_workspace** with action "list": See all variables
-- **simulink_query**: Explore model structure
+- **simulink_model**: Explore model structure (with include_screenshot for visuals)
 - **file_read** / **Read**: Read existing files
 - **file_list** / **Glob**: Find files
 - **Grep**: Search code content

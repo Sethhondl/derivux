@@ -1,0 +1,213 @@
+# PID Controller Design Workflow
+# Classical control system design with automatic tuning
+#
+# This workflow guides engineers through designing PID controllers
+# for dynamic systems, with stability verification and iterative
+# refinement based on performance requirements.
+
+name: PID Controller Design
+description: >
+  Design a PID controller for a dynamic system with automatic stability
+  verification, performance analysis, and interactive tuning. Includes
+  Bode plots, step response, and stability margin checks.
+
+trigger_phrases:
+  - "tune PID"
+  - "tune a PID"
+  - "PID tuning"
+  - "design controller"
+  - "design a controller"
+  - "PID controller"
+  - "design PID"
+  - "control design"
+  - "controller design"
+  - "tune controller"
+
+agent: controls
+
+workflow:
+  - step: gather_requirements
+    description: Understand the plant model and control objectives
+    question_group:
+      text: What is your plant model format?
+      header: Plant Model
+      options:
+        - id: tf
+          label: Transfer function
+          description: Numerator and denominator polynomials (e.g., tf(1, [1 2 1]))
+        - id: ss
+          label: State-space
+          description: A, B, C, D matrices (e.g., ss(A, B, C, D))
+        - id: simulink
+          label: Simulink model
+          description: Plant is modeled in Simulink
+        - id: data
+          label: From experimental data
+          description: Identify model from input-output data
+    prompts:
+      - "Determine the plant model to be controlled"
+      - "Check if the plant is stable, unstable, or has delays"
+      - "Identify the system type (0, 1, 2) for steady-state error analysis"
+    auto_actions:
+      - "Load or create the plant transfer function"
+      - "Plot plant step response"
+      - "Analyze plant characteristics (poles, zeros, DC gain)"
+
+  - step: define_specifications
+    description: Establish performance requirements
+    question_group:
+      text: What is your primary control objective?
+      header: Objective
+      options:
+        - id: tracking
+          label: Reference tracking
+          description: Follow setpoint changes accurately
+        - id: disturbance
+          label: Disturbance rejection
+          description: Reject load disturbances quickly
+        - id: balanced
+          label: Balanced (Recommended)
+          description: Good tracking and disturbance rejection
+        - id: robust
+          label: Robustness
+          description: Maintain stability despite plant uncertainty
+    prompts:
+      - "Ask about desired response speed (rise time or bandwidth)"
+      - "Ask about acceptable overshoot"
+      - "Ask about steady-state error requirements"
+    checkpoints:
+      - check: plant_defined
+        description: Plant model is available for design
+
+  - step: initial_design
+    description: Create initial PID controller using automatic tuning
+    question_group:
+      text: Which tuning method should we use?
+      header: Tuning Method
+      options:
+        - id: pidtune
+          label: MATLAB pidtune (Recommended)
+          description: Automatic balanced tuning
+        - id: ziegler_nichols
+          label: Ziegler-Nichols
+          description: Classic method, good starting point
+        - id: imc
+          label: IMC (Internal Model Control)
+          description: Model-based, single tuning parameter
+        - id: manual
+          label: Manual tuning
+          description: Start from scratch, full control
+    prompts:
+      - "Design initial PID controller using selected method"
+      - "Display the controller gains (Kp, Ki, Kd)"
+      - "Show the controller transfer function"
+    auto_actions:
+      - "Use pidtune or selected method to design controller"
+      - "Create PID controller object"
+      - "Display gains in standard form"
+    outputs:
+      - "PID gains (Kp, Ki, Kd)"
+      - "Controller transfer function"
+
+  - step: stability_analysis
+    description: Verify closed-loop stability
+    prompts:
+      - "Compute stability margins (gain margin, phase margin)"
+      - "Generate Bode plot of open-loop system"
+      - "Check that margins meet requirements (GM > 6dB, PM > 45°)"
+    auto_actions:
+      - "Form open-loop transfer function L = C * G"
+      - "Compute and display stability margins"
+      - "Generate Bode plot with margin annotations"
+    checkpoints:
+      - check: gain_margin
+        threshold: 6
+        unit: "dB"
+        comparison: ">="
+        description: Gain margin should be at least 6 dB
+      - check: phase_margin
+        threshold: 45
+        unit: "deg"
+        comparison: ">="
+        description: Phase margin should be at least 45 degrees
+    outputs:
+      - "Bode plot with stability margins"
+      - "Margin values (Gm, Pm, Wcg, Wcp)"
+
+  - step: performance_analysis
+    description: Analyze closed-loop performance
+    prompts:
+      - "Simulate closed-loop step response"
+      - "Measure rise time, settling time, overshoot"
+      - "Compare to specifications"
+    auto_actions:
+      - "Form closed-loop transfer function T = C*G/(1+C*G)"
+      - "Simulate and plot step response"
+      - "Extract performance metrics using stepinfo"
+    checkpoints:
+      - check: overshoot
+        threshold: 20
+        unit: "%"
+        comparison: "<="
+        description: Overshoot should be less than 20%
+      - check: closed_loop_stable
+        description: Closed-loop system must be stable
+    outputs:
+      - "Closed-loop step response plot"
+      - "Performance metrics table"
+
+  - step: iterate
+    description: Refine controller based on results
+    question_group:
+      text: How would you like to adjust the controller?
+      header: Refinement
+      options:
+        - id: faster
+          label: Faster response
+          description: Increase bandwidth (may increase overshoot)
+        - id: less_overshoot
+          label: Less overshoot
+          description: More conservative gains (slower response)
+        - id: better_disturbance
+          label: Better disturbance rejection
+          description: Increase integral action
+        - id: more_robust
+          label: More robust
+          description: Increase stability margins
+        - id: accept
+          label: Accept design
+          description: Current controller meets requirements
+    prompts:
+      - "Adjust gains based on selected refinement direction"
+      - "Re-analyze stability and performance"
+      - "Show comparison with previous design"
+    auto_actions:
+      - "Modify PID gains based on selected objective"
+      - "Update plots and metrics"
+    outputs:
+      - "Updated PID gains"
+      - "Comparison before/after"
+
+  - step: finalize
+    description: Finalize controller and generate implementation
+    question_group:
+      text: What would you like to do with the controller?
+      header: Implementation
+      options:
+        - id: save_workspace
+          label: Save to workspace
+          description: Keep controller object in MATLAB workspace
+        - id: simulink_block
+          label: Create Simulink block
+          description: Generate PID Controller block for Simulink
+        - id: export_code
+          label: Export MATLAB code
+          description: Generate reusable MATLAB code
+        - id: discrete
+          label: Discretize for implementation
+          description: Convert to discrete-time for digital implementation
+    outputs:
+      - "Final PID gains with units"
+      - "Controller transfer function"
+      - "Summary of stability margins and performance"
+      - "Implementation code/block as requested"

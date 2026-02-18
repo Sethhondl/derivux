@@ -23,7 +23,7 @@ class EvalConfig:
     pass_threshold: float = 0.7  # Minimum score to pass a test case
 
     # Judge model configuration
-    judge_model: str = "claude-sonnet-4-20250514"
+    judge_model: str = "claude-sonnet-4-5"
     judge_max_tokens: int = 1024
 
     # Agent configuration
@@ -37,10 +37,19 @@ class EvalConfig:
     # Mock MATLAB settings
     use_mock_matlab: bool = True
 
+    # E2E mode: drive prompts through the real SessionProcessor pipeline
+    e2e_mode: bool = False
+    agent_name: str = "general"
+    matlab_session_name: Optional[str] = None
+
     def __post_init__(self):
-        """Ensure directories exist."""
+        """Ensure directories exist and adjust defaults for E2E mode."""
         self.test_cases_dir = Path(self.test_cases_dir)
         self.output_dir = Path(self.output_dir)
+
+        # E2E tests need more time (SDK startup + tool execution)
+        if self.e2e_mode and self.default_timeout < 120:
+            self.default_timeout = 120
 
 
 # Default configuration instance

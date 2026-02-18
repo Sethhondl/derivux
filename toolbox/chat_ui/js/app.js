@@ -143,6 +143,34 @@ var App = (function() {
         EventBus.on('state:status.text', function(data) {
             Status.setStatus(State.get('status.state'), data.value);
         });
+
+        // Export functionality
+        var exportBtn = document.getElementById('export-btn');
+        if (exportBtn) {
+            exportBtn.addEventListener('click', function() {
+                var tabId = SessionManager.getActiveTabId();
+                if (tabId) {
+                    Status.setStatus('working', 'Exporting...');
+                    Bridge.send('exportSession', { tabId: tabId });
+                }
+            });
+        }
+
+        // Handle export response
+        EventBus.on('export:response', function(data) {
+            if (data.success) {
+                Status.setStatus('ready', 'Exported to ' + data.folderPath);
+                // Show success message in status area for 5 seconds
+                setTimeout(function() {
+                    Status.setStatus('ready', 'Ready');
+                }, 5000);
+            } else {
+                Status.setStatus('ready', 'Export failed: ' + (data.error || 'Unknown error'));
+                setTimeout(function() {
+                    Status.setStatus('ready', 'Ready');
+                }, 5000);
+            }
+        });
     }
 
     /**

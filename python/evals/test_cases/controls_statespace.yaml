@@ -1,0 +1,94 @@
+version: "1.0"
+name: "Controls - State-Space Design Tests"
+
+test_cases:
+  - id: "ctrl_ss_001"
+    name: "Full-state feedback via pole placement"
+    tags: ["controls", "state_space", "real_matlab"]
+
+    prompt: |
+      Design a full-state feedback controller for the system:
+        A = [0 1; -2 -3], B = [0; 1], C = [1 0], D = 0
+
+      Place the closed-loop poles at s = -5 and s = -6.
+
+      Use place() or acker() to compute the gain vector K.
+      Verify the closed-loop poles match the desired locations.
+
+    evaluation_criteria:
+      - "Defines the state-space matrices A, B, C, D correctly"
+      - "Uses place() or acker() to compute gain vector K"
+      - "Specifies desired poles at [-5, -6]"
+      - "Verifies closed-loop poles of (A - B*K) match desired locations"
+      - "Uses eig() to check the closed-loop eigenvalues"
+      - "The actual eig() output confirms closed-loop poles at -5 and -6"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2
+
+  - id: "ctrl_ss_002"
+    name: "Observer design with convergence verification"
+    tags: ["controls", "state_space", "observer", "real_matlab"]
+
+    prompt: |
+      Design a Luenberger observer for the system:
+        A = [0 1; -2 -3], B = [0; 1], C = [1 0], D = 0
+
+      The observer poles should be faster than the controller poles.
+      If controller poles are at [-5, -6], place observer poles at [-15, -18].
+
+      Compute the observer gain L using place() on the dual system (A', C').
+      Verify that the observer error dynamics poles are at the desired locations.
+
+    evaluation_criteria:
+      - "Defines the state-space model correctly"
+      - "Computes observer gain L using place(A', C', desired_poles)' or equivalent"
+      - "Observer poles are placed faster than controller poles"
+      - "Verifies observer poles with eig(A - L*C)"
+      - "Explains the separation principle (observer/controller independence)"
+      - "The actual eig() output confirms observer poles at -15 and -18"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2
+
+  - id: "ctrl_ss_003"
+    name: "LQR design with Q/R trade-offs"
+    tags: ["controls", "state_space", "lqr", "real_matlab"]
+
+    prompt: |
+      Design an LQR controller for the double integrator:
+        A = [0 1; 0 0], B = [0; 1], C = [1 0], D = 0
+
+      Compare two Q/R weightings:
+      1. Q = eye(2), R = 1 (balanced)
+      2. Q = diag([10, 1]), R = 1 (position-weighted)
+
+      For each, compute K using lqr(), form the closed-loop system,
+      and compare step responses. Explain how Q weighting affects
+      the trade-off between state regulation and control effort.
+
+    evaluation_criteria:
+      - "Defines the double integrator state-space model"
+      - "Computes LQR gain K for both Q/R weightings using lqr()"
+      - "Shows that higher Q weight on position leads to faster position response"
+      - "Compares step responses or closed-loop poles for both designs"
+      - "Explains the Q/R trade-off in terms of performance vs control effort"
+      - "The actual eig() output confirms all closed-loop poles have negative real parts"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2

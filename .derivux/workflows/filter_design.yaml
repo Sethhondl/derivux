@@ -1,0 +1,197 @@
+# Filter Design Workflow
+# Design and validate digital filters for signal processing
+#
+# This workflow guides engineers through designing filters for
+# noise removal, signal conditioning, and frequency-selective
+# processing of measurement data.
+
+name: Digital Filter Design
+description: >
+  Design a digital filter with automatic validation of Nyquist criterion,
+  filter stability, and frequency response specifications. Includes
+  before/after comparison plots.
+
+trigger_phrases:
+  - "design filter"
+  - "design a filter"
+  - "filter design"
+  - "lowpass filter"
+  - "highpass filter"
+  - "bandpass filter"
+  - "bandstop filter"
+  - "notch filter"
+  - "filter the signal"
+  - "remove noise"
+  - "filter noise"
+  - "smooth the data"
+
+agent: signals
+
+workflow:
+  - step: analyze_signal
+    description: Examine the input signal to understand its characteristics
+    question_group:
+      text: What do you want to achieve with filtering?
+      header: Filter Goal
+      options:
+        - id: noise_removal
+          label: Remove noise
+          description: Reduce high-frequency noise while preserving signal
+        - id: extract_frequency
+          label: Extract frequency band
+          description: Isolate a specific frequency range
+        - id: remove_frequency
+          label: Remove specific frequency
+          description: Eliminate a narrowband interference (like 60 Hz)
+        - id: smooth
+          label: Smooth the data
+          description: General smoothing/low-pass filtering
+    prompts:
+      - "Determine the sampling rate of the signal"
+      - "Compute and display the spectrum (FFT) of the signal"
+      - "Identify noise characteristics and frequency content"
+    auto_actions:
+      - "Detect sampling rate from signal time vector"
+      - "Compute power spectral density using pwelch"
+      - "Plot spectrum to identify signal vs noise bands"
+    checkpoints:
+      - check: sampling_rate_known
+        description: Sampling rate has been determined
+      - check: spectrum_computed
+        description: Signal spectrum has been analyzed
+
+  - step: specify_requirements
+    description: Define filter specifications based on signal analysis
+    question_group:
+      text: What type of filter do you need?
+      header: Filter Type
+      options:
+        - id: lowpass
+          label: Lowpass
+          description: Pass frequencies below cutoff, block above
+        - id: highpass
+          label: Highpass
+          description: Block frequencies below cutoff, pass above
+        - id: bandpass
+          label: Bandpass
+          description: Pass frequencies within a range, block outside
+        - id: bandstop
+          label: Bandstop/Notch
+          description: Block frequencies within a range, pass outside
+    prompts:
+      - "Determine the cutoff frequency (must be less than half the sampling rate)"
+      - "Ask about passband ripple tolerance"
+      - "Ask about stopband attenuation requirements"
+    checkpoints:
+      - check: nyquist_satisfied
+        description: Cutoff frequency is below Nyquist limit (fs/2)
+
+  - step: design_filter
+    description: Design the filter and compute coefficients
+    question_group:
+      text: Which filter design method should we use?
+      header: Design Method
+      options:
+        - id: butterworth
+          label: Butterworth (Recommended)
+          description: Maximally flat passband, gentle rolloff
+        - id: chebyshev1
+          label: Chebyshev Type I
+          description: Steeper rolloff, allows passband ripple
+        - id: chebyshev2
+          label: Chebyshev Type II
+          description: Steeper rolloff, ripple only in stopband
+        - id: elliptic
+          label: Elliptic
+          description: Steepest rolloff, ripple in both bands
+        - id: fir
+          label: FIR (Windowed)
+          description: Always stable, linear phase, higher order needed
+    prompts:
+      - "Design the filter using the selected method"
+      - "Compute filter coefficients (b, a) or second-order sections (SOS)"
+      - "Display filter order"
+    auto_actions:
+      - "Design filter using butter/cheby1/cheby2/ellip/fir1"
+      - "Convert to second-order sections for numerical stability"
+      - "Plot frequency response (magnitude and phase)"
+    checkpoints:
+      - check: filter_stable
+        description: All filter poles are inside unit circle
+
+  - step: verify_response
+    description: Verify the filter meets specifications
+    prompts:
+      - "Plot magnitude response (in dB) vs frequency"
+      - "Verify passband flatness and stopband attenuation"
+      - "Check phase response (if phase matters)"
+    auto_actions:
+      - "Compute and plot Bode diagram (magnitude and phase)"
+      - "Measure actual passband ripple"
+      - "Measure actual stopband attenuation"
+    checkpoints:
+      - check: passband_ripple
+        threshold: 1.0
+        unit: "dB"
+        comparison: "<="
+        description: Passband ripple should be less than 1 dB
+      - check: stopband_attenuation
+        threshold: 40
+        unit: "dB"
+        comparison: ">="
+        description: Stopband should have at least 40 dB attenuation
+    outputs:
+      - "Magnitude response plot"
+      - "Phase response plot"
+      - "Filter coefficients"
+
+  - step: apply_filter
+    description: Apply the filter to the signal and visualize results
+    question_group:
+      text: How should the filter be applied?
+      header: Filter Method
+      options:
+        - id: filtfilt
+          label: Zero-phase (filtfilt) (Recommended)
+          description: No phase distortion, processes forward and backward
+        - id: filter
+          label: Causal (filter)
+          description: Real-time capable, introduces phase delay
+        - id: sosfilt
+          label: SOS form
+          description: Better numerical stability for high-order filters
+    prompts:
+      - "Apply the filter to the signal"
+      - "Create before/after comparison plot"
+      - "Show spectrum comparison"
+    auto_actions:
+      - "Apply filter using selected method"
+      - "Plot original and filtered signals (time domain)"
+      - "Plot original and filtered spectra (frequency domain)"
+    outputs:
+      - "Time-domain comparison plot"
+      - "Frequency-domain comparison plot"
+      - "Filtered signal in workspace"
+
+  - step: finalize
+    description: Finalize and provide filter implementation
+    question_group:
+      text: How would you like to proceed?
+      header: Next Steps
+      options:
+        - id: accept
+          label: Accept filter
+          description: Save filtered data and filter coefficients
+        - id: adjust
+          label: Adjust parameters
+          description: Modify cutoff, order, or filter type
+        - id: different_signal
+          label: Apply to different signal
+          description: Use this filter on another signal
+        - id: export
+          label: Export filter
+          description: Save filter coefficients to file
+    outputs:
+      - "Filter coefficients (b, a or SOS)"
+      - "MATLAB code to recreate the filter"
+      - "Filtered signal saved to workspace"

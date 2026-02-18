@@ -1,13 +1,18 @@
 """Simulink diagram layout optimization.
 
 Provides layout algorithms for Simulink models:
+- engine: Uses derivux.SimulinkLayoutEngine (6-phase pipeline with
+  crossing minimization and orthogonal wire routing) — default
 - builtin: Use Simulink's built-in arrangeSystem
 - hierarchical: Layered left-to-right layout
 - force_directed: Physics-based optimal layout
 
-The force-directed algorithm treats blocks as charged particles
-and connections as springs, iteratively minimizing energy to
-achieve an aesthetically pleasing layout.
+The engine algorithm delegates to the MATLAB SimulinkLayoutEngine class
+which provides the highest quality results with proper layer assignment,
+crossing minimization, coordinate assignment, and orthogonal wire routing.
+
+Layout operations automatically capture a screenshot after completion
+since layout is inherently visual.
 """
 
 import logging
@@ -15,6 +20,7 @@ from typing import Any, Dict
 
 from ..tool.base import Tool, ToolResult, ToolCategory, ParameterDef
 from ..tool.context import ToolContext
+from .capture import capture_simulink_screenshot
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +29,7 @@ class SimulinkLayoutTool(Tool):
     """Optimize Simulink diagram layout.
 
     Algorithms:
+    - engine: Best quality — uses derivux.SimulinkLayoutEngine (default)
     - builtin: Fast, uses MATLAB's arrangeSystem
     - hierarchical: Layered, good for signal flow diagrams
     - force_directed: Physics-based, best for complex interconnected models
@@ -46,8 +53,8 @@ class SimulinkLayoutTool(Tool):
             description="Layout algorithm to use",
             type="string",
             required=False,
-            default="builtin",
-            enum=["builtin", "hierarchical", "force_directed"]
+            default="engine",
+            enum=["engine", "builtin", "hierarchical", "force_directed"]
         ),
         "spacing": ParameterDef(
             name="spacing",
@@ -68,7 +75,7 @@ class SimulinkLayoutTool(Tool):
     async def execute(self, args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         """Execute layout optimization."""
         model = args.get("model", "")
-        algorithm = args.get("algorithm", "builtin")
+        algorithm = args.get("algorithm", "engine")
         spacing = args.get("spacing", 50)
         iterations = args.get("iterations", 100)
 
@@ -79,7 +86,9 @@ class SimulinkLayoutTool(Tool):
 
         safe_model = model.replace("'", "''")
 
-        if algorithm == "builtin":
+        if algorithm == "engine":
+            return await self._engine_layout(safe_model, spacing, ctx)
+        elif algorithm == "builtin":
             return await self._builtin_layout(safe_model, ctx)
         elif algorithm == "hierarchical":
             return await self._hierarchical_layout(safe_model, spacing, ctx)
@@ -88,11 +97,57 @@ class SimulinkLayoutTool(Tool):
         else:
             return ToolResult.error(f"Unknown algorithm: {algorithm}")
 
+    async def _engine_layout(
+        self,
+        model: str,
+        spacing: int,
+        ctx: ToolContext
+    ) -> ToolResult:
+        """Use derivux.SimulinkLayoutEngine for high-quality layout.
+
+        This delegates to the MATLAB class which provides a 6-phase pipeline:
+        1. Graph extraction
+        2. Auto-sizing blocks to fit text
+        3. Layer assignment (topological)
+        4. Crossing minimization (barycenter heuristic)
+        5. Coordinate assignment with vertical alignment
+        6. Orthogonal wire routing
+        """
+        ctx.report_progress(20, 100, "Running SimulinkLayoutEngine...")
+
+        exec_result = await ctx.engine.execute(f"""
+            try
+                load_system('{model}');
+                engine = derivux.SimulinkLayoutEngine('{model}');
+                engine.optimize('Spacing', {spacing});
+                blocks = engine.Blocks;
+                edges = engine.Edges;
+                disp(['Layout engine complete: ' num2str(length(blocks)) ...
+                      ' blocks, ' num2str(length(edges)) ' edges optimized']);
+            catch ME
+                disp(['Error: ' ME.message]);
+            end
+        """, capture_figures=False, timeout=120.0)
+
+        if not exec_result.success:
+            return ToolResult.error(exec_result.error)
+        result = exec_result.output
+
+        ctx.report_progress(90, 100, "Capturing screenshot...")
+
+        if "Error:" not in result:
+            await capture_simulink_screenshot(
+                ctx, model, caption=f"Engine layout: {model}"
+            )
+
+        ctx.report_progress(100, 100, "Complete")
+        return ToolResult.text(result.strip())
+
     async def _builtin_layout(self, model: str, ctx: ToolContext) -> ToolResult:
         """Use Simulink's built-in layout."""
         ctx.report_progress(20, 100, "Applying built-in layout...")
 
-        result = await ctx.engine.eval(f"""
+        exec_result = await ctx.engine.execute(f"""
             try
                 load_system('{model}');
                 Simulink.BlockDiagram.arrangeSystem('{model}');
@@ -102,7 +157,19 @@ class SimulinkLayoutTool(Tool):
             catch ME
                 disp(['Error: ' ME.message]);
             end
-        """, timeout=60.0)
+        """, capture_figures=False, timeout=60.0)
+
+        if not exec_result.success:
+            return ToolResult.error(exec_result.error)
+        result = exec_result.output
+
+        ctx.report_progress(90, 100, "Capturing screenshot...")
+
+        # Always capture screenshot after layout (layout is visual by nature)
+        if "Error:" not in result:
+            await capture_simulink_screenshot(
+                ctx, model, caption=f"Layout applied: {model}"
+            )
 
         ctx.report_progress(100, 100, "Complete")
         return ToolResult.text(result.strip())
@@ -116,7 +183,7 @@ class SimulinkLayoutTool(Tool):
         """Apply hierarchical (layered) layout."""
         ctx.report_progress(20, 100, "Analyzing model structure...")
 
-        result = await ctx.engine.eval(f"""
+        exec_result = await ctx.engine.execute(f"""
             model = '{model}';
             spacing = {spacing};
 
@@ -185,9 +252,7 @@ class SimulinkLayoutTool(Tool):
                     layerY{{i}} = find(layers == i);
                 end
 
-                % Set positions
-                blockWidth = 100;
-                blockHeight = 40;
+                % Set positions (preserve each block's actual size)
                 xOffset = 50;
                 yOffset = 50;
 
@@ -197,6 +262,10 @@ class SimulinkLayoutTool(Tool):
 
                     for j = 1:numInLayer
                         idx = blocksInLayer(j);
+                        pos = get_param(blocks{{idx}}, 'Position');
+                        blockWidth = max(pos(3) - pos(1), 60);
+                        blockHeight = max(pos(4) - pos(2), 40);
+
                         x = xOffset + (L - 1) * (blockWidth + spacing);
                         y = yOffset + (j - 1) * (blockHeight + spacing);
 
@@ -214,7 +283,19 @@ class SimulinkLayoutTool(Tool):
             catch ME
                 disp(['Error: ' ME.message]);
             end
-        """, timeout=90.0)
+        """, capture_figures=False, timeout=90.0)
+
+        if not exec_result.success:
+            return ToolResult.error(exec_result.error)
+        result = exec_result.output
+
+        ctx.report_progress(90, 100, "Capturing screenshot...")
+
+        # Always capture screenshot after layout (layout is visual by nature)
+        if "Error:" not in result:
+            await capture_simulink_screenshot(
+                ctx, model, caption=f"Hierarchical layout: {model}"
+            )
 
         ctx.report_progress(100, 100, "Complete")
         return ToolResult.text(result.strip())
@@ -229,7 +310,7 @@ class SimulinkLayoutTool(Tool):
         """Apply force-directed layout algorithm."""
         ctx.report_progress(10, 100, "Analyzing model structure...")
 
-        result = await ctx.engine.eval(f"""
+        exec_result = await ctx.engine.execute(f"""
             model = '{model}';
             k = {spacing};  % Natural spring length
             maxIter = {iterations};
@@ -332,12 +413,12 @@ class SimulinkLayoutTool(Tool):
                 minPos = min(positions);
                 positions = positions - minPos + 50;
 
-                % Apply positions to blocks
-                blockWidth = 100;
-                blockHeight = 40;
-
+                % Apply positions to blocks (preserve actual block sizes)
                 for i = 1:n
                     try
+                        pos = get_param(blocks{{i}}, 'Position');
+                        blockWidth = max(pos(3) - pos(1), 60);
+                        blockHeight = max(pos(4) - pos(2), 40);
                         newPos = [positions(i,1), positions(i,2), ...
                                   positions(i,1)+blockWidth, positions(i,2)+blockHeight];
                         set_param(blocks{{i}}, 'Position', round(newPos));
@@ -351,7 +432,19 @@ class SimulinkLayoutTool(Tool):
             catch ME
                 disp(['Error: ' ME.message]);
             end
-        """, timeout=120.0)
+        """, capture_figures=False, timeout=120.0)
+
+        if not exec_result.success:
+            return ToolResult.error(exec_result.error)
+        result = exec_result.output
+
+        ctx.report_progress(90, 100, "Capturing screenshot...")
+
+        # Always capture screenshot after layout (layout is visual by nature)
+        if "Error:" not in result:
+            await capture_simulink_screenshot(
+                ctx, model, caption=f"Force-directed layout: {model}"
+            )
 
         ctx.report_progress(100, 100, "Complete")
         return ToolResult.text(result.strip())

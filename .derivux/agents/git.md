@@ -5,7 +5,8 @@ command: /git
 permissions:
   matlab_execute: deny
   matlab_plot: deny
-  simulink_query: deny
+  simulink_model: deny
+  simulink_capture: deny
   simulink_modify: deny
 ---
 

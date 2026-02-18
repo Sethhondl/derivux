@@ -7,6 +7,7 @@ Provides:
 - Models: Message, Session, Tab, ContentBlock, etc. (all from session.py)
 """
 
+from .conversation_log import ConversationLogger
 from .processor import SessionProcessor
 from .session import (
     # Main class
@@ -31,6 +32,7 @@ __all__ = [
     "SessionState",
     "SessionProcessor",
     "SessionError",
+    "ConversationLogger",
     # Enums
     "Role",
     "ContentType",

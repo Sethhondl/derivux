@@ -44,6 +44,7 @@
 
 /* Header Buttons */
 #clear-btn,
+#export-btn,
 #settings-btn {
     width: 32px;
     height: 32px;
@@ -59,6 +60,7 @@
 }
 
 #clear-btn:hover,
+#export-btn:hover,
 #settings-btn:hover {
     background-color: var(--bg-tertiary);
     color: var(--text-primary);
@@ -68,6 +70,12 @@
 #clear-btn:active {
     background-color: var(--error-color);
     border-color: var(--error-color);
+    color: white;
+}
+
+#export-btn:active {
+    background-color: var(--success-color);
+    border-color: var(--success-color);
     color: white;
 }
 

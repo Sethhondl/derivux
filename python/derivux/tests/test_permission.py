@@ -65,24 +65,30 @@ class TestPermissionSystem:
         assert Permission.check("write", agent="plan") == PermissionState.DENY
         assert Permission.check("bash", agent="plan") == PermissionState.ASK
 
-    def test_runtime_override_highest_priority(self):
-        """Test that runtime overrides take highest priority."""
-        Permission.set_default("test_tool", PermissionState.ALLOW)
-        Permission.set_agent_override("build", "test_tool", PermissionState.ASK)
-        Permission.set_runtime_override("test_tool", PermissionState.DENY)
+    def test_auto_execute_overrides_ask(self):
+        """Test that auto_execute converts ASK to ALLOW."""
+        Permission.set_default("test_tool", PermissionState.ASK)
+        assert Permission.check("test_tool") == PermissionState.ASK
 
-        # Runtime override wins even with agent specified
-        assert Permission.check("test_tool", agent="build") == PermissionState.DENY
+        Permission.set_auto_execute(True)
+        assert Permission.check("test_tool") == PermissionState.ALLOW
 
-    def test_clear_runtime_overrides(self):
-        """Test clearing runtime overrides."""
-        Permission.set_default("tool", PermissionState.ALLOW)
-        Permission.set_runtime_override("tool", PermissionState.DENY)
+    def test_auto_execute_does_not_override_deny(self):
+        """Test that auto_execute does NOT override DENY permissions."""
+        Permission.set_default("test_tool", PermissionState.DENY)
+        Permission.set_auto_execute(True)
 
-        assert Permission.check("tool") == PermissionState.DENY
+        # DENY should remain DENY even with auto_execute
+        assert Permission.check("test_tool") == PermissionState.DENY
 
-        Permission.clear_runtime_overrides()
-        assert Permission.check("tool") == PermissionState.ALLOW
+    def test_disable_auto_execute_restores_ask(self):
+        """Test that disabling auto_execute restores ASK behavior."""
+        Permission.set_default("test_tool", PermissionState.ASK)
+        Permission.set_auto_execute(True)
+        assert Permission.check("test_tool") == PermissionState.ALLOW
+
+        Permission.set_auto_execute(False)
+        assert Permission.check("test_tool") == PermissionState.ASK
 
     def test_convenience_methods(self):
         """Test is_allowed, is_denied, needs_approval."""

@@ -34,6 +34,7 @@ from .session import (
 
 
 from .config import ConfigLoader, load_config
+from .config.models import DEFAULT_MODEL_ID, get_models_for_ui, migrate_model_id
 from .tool.builtin import register_builtin_tools
 
 # Import utilities
@@ -66,11 +67,26 @@ class MatlabBridge:
         end
     """
 
-    def __init__(self):
+    def __init__(self, logging_config: Optional[Dict[str, Any]] = None):
         """Initialize the bridge.
 
         Requires Claude Agent SDK to be installed.
+
+        Args:
+            logging_config: Optional dict with logging settings from MATLAB.
+                Keys: session_id, enabled, level, log_directory, log_sensitive_data.
+                When provided, configures the logger before any writes occur,
+                preventing an orphaned log file from the auto-generated session ID.
         """
+        # Configure logger FIRST so all writes use the correct session ID
+        if logging_config:
+            configure_logger(
+                enabled=logging_config.get("enabled", True),
+                level=logging_config.get("level", "INFO"),
+                log_directory=logging_config.get("log_directory") or None,
+                log_sensitive_data=logging_config.get("log_sensitive_data", True),
+                session_id=logging_config.get("session_id"),
+            )
         self._logger = get_logger()
 
         if not AGENT_SDK_AVAILABLE:
@@ -82,7 +98,10 @@ class MatlabBridge:
         self._initialize_new_architecture()
 
         # Model selection
-        self._current_model: str = "claude-sonnet-4-5"
+        self._current_model: str = DEFAULT_MODEL_ID
+
+        # Extended context (1M token beta)
+        self._extended_context: bool = False
 
         # Session processor (replaces MatlabAgent)
         self._processor: Optional[SessionProcessor] = None
@@ -113,15 +132,30 @@ class MatlabBridge:
         self._shutdown_lock = threading.Lock()
         self._atexit_registered = False
 
+        # Conversation logger - writes Markdown transcripts
+        from .session.conversation_log import ConversationLogger
+
+        conversation_logger = None
+        if self._config and self._config.conversation_log_enabled:
+            log_dir = self._config.conversation_log_directory or self._config.log_directory
+            if not log_dir:
+                # Default to project logs/ directory
+                package_dir = Path(__file__).parent
+                log_dir = str(package_dir.parent.parent / "logs")
+            conversation_logger = ConversationLogger(
+                log_dir=log_dir,
+                enabled=True,
+            )
+
         # Session state - single source of truth for session/tab state
         # Uses the unified SessionState API with to_js() for JS-compatible exports
-        self._session_state = SessionState()
+        self._session_state = SessionState(conversation_logger=conversation_logger)
 
         # Try to load persisted state
         self._session_state.load_persisted()
 
         # Initialize SDK mode
-        self._processor = SessionProcessor(model=self._current_model)
+        self._processor = SessionProcessor(model=self._current_model, extended_context=self._extended_context)
         self._start_persistent_loop()
 
         # Engine pool initialization is DEFERRED - cannot connect to MATLAB
@@ -897,10 +931,11 @@ class MatlabBridge:
             await self._processor.stop()
             self._processor_running = False
 
-        self._processor = SessionProcessor(model=self._current_model)
+        self._processor = SessionProcessor(model=self._current_model, extended_context=self._extended_context)
 
     def update_model(self, model_name: str) -> None:
         """Update the model for subsequent requests."""
+        model_name = migrate_model_id(model_name)
         self._current_model = model_name
         if self._processor:
             self._processor.set_model(model_name)
@@ -909,13 +944,34 @@ class MatlabBridge:
         """Get the currently configured model."""
         return self._current_model
 
+    def get_available_models(self) -> list:
+        """Get available models for UI dropdown population.
+
+        Returns:
+            List of dicts with model info (id, displayName, shortName, etc.)
+        """
+        return get_models_for_ui()
+
+    def update_extended_context(self, enabled: bool) -> None:
+        """Enable or disable extended context (1M token beta).
+
+        Args:
+            enabled: Whether to enable extended context
+        """
+        self._extended_context = bool(enabled)
+        if self._processor:
+            self._processor.set_extended_context(self._extended_context)
+
     def set_headless_mode(self, enabled: bool) -> None:
         """Set headless mode for figure/model window suppression.
 
-        Note: This is now a no-op. Figure capture is handled by the subprocess
-        worker, which manages figure visibility automatically.
+        Note: This is a no-op. Figure visibility is managed at two levels:
+        - Subprocess worker: Always suppresses figures (re-asserts DefaultFigureVisible
+          before each execution and forces invisible before capture)
+        - CodeExecutor (MATLAB-side): Manages its own HeadlessMode property,
+          set directly by ChatUIController
         """
-        pass  # No longer needed - subprocess worker handles figure capture
+        pass
 
     def get_conversation_turns(self) -> int:
         """Get the current conversation turn count."""
@@ -1237,6 +1293,14 @@ class MatlabBridge:
         except SessionError:
             return False
 
+    def get_conversation_dir(self, tab_id: str) -> str:
+        """Get conversation log directory for a tab.
+
+        Returns:
+            Absolute path to the conversation directory, or empty string.
+        """
+        return self._session_state.get_conversation_dir(tab_id) or ""
+
     def switch_tab(
         self,
         from_tab_id: str,
@@ -1479,13 +1543,12 @@ class MatlabBridge:
             return False
 
     def get_image_by_id(self, image_id: str) -> Optional[Dict[str, Any]]:
-        """Get an image from the ImageStore by its ID.
+        """Get an image from the ImageStore by its ID, with disk fallback.
 
-        This allows the frontend to retrieve images by ID instead of
-        always having base64 data embedded in messages. Useful for:
-        - Lazy loading images on tab switches
-        - Reducing message payload sizes
-        - Re-fetching images that may have been lost
+        Retrieval order:
+        1. In-memory ImageStore (fast path)
+        2. Disk: ~/.derivux/session_assets/**/{image_id}.png (fallback for
+           images evicted from ImageStore by TTL or capacity pruning)
 
         Args:
             image_id: The unique image ID from ImageStore
@@ -1501,20 +1564,25 @@ class MatlabBridge:
             store = get_image_store()
 
             image = store.get(image_id)
-            if not image:
-                self._logger.debug("MatlabBridge", "image_not_found", {
-                    "image_id": image_id
-                })
-                return None
+            if image:
+                return {
+                    "id": image.id,
+                    "data": store.get_base64(image_id),
+                    "media_type": image.media_type,
+                    "caption": image.caption,
+                    "alt_text": image.alt_text,
+                    "source_tool": image.source_tool,
+                }
 
-            return {
-                "id": image.id,
-                "data": store.get_base64(image_id),
-                "media_type": image.media_type,
-                "caption": image.caption,
-                "alt_text": image.alt_text,
-                "source_tool": image.source_tool,
-            }
+            # Disk fallback — image may have been evicted from in-memory store
+            disk_result = self._load_image_from_disk(image_id)
+            if disk_result:
+                return disk_result
+
+            self._logger.debug("MatlabBridge", "image_not_found", {
+                "image_id": image_id
+            })
+            return None
 
         except Exception as e:
             self._logger.warn("MatlabBridge", "get_image_error", {
@@ -1522,6 +1590,68 @@ class MatlabBridge:
                 "error": str(e)
             })
             return None
+
+    def _load_image_from_disk(self, image_id: str) -> Optional[Dict[str, Any]]:
+        """Load an image from session_assets on disk and re-populate ImageStore.
+
+        Searches ~/.derivux/session_assets/**/{image_id}.* for the file,
+        reads it, stores it back into ImageStore for future fast access,
+        and returns the base64 payload.
+
+        Args:
+            image_id: The image ID (used as filename stem)
+
+        Returns:
+            Dict with base64 data and metadata, or None if not found on disk
+        """
+        import base64 as b64
+        from pathlib import Path
+        from .media import get_image_store
+
+        assets_dir = Path.home() / ".derivux" / "session_assets"
+        if not assets_dir.exists():
+            return None
+
+        # Search all session subdirectories for this image
+        for img_file in assets_dir.glob(f"*/{image_id}.*"):
+            try:
+                img_bytes = img_file.read_bytes()
+                ext = img_file.suffix.lower()
+                media_type = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+
+                # Re-populate ImageStore so future requests are fast
+                store = get_image_store()
+                from .media.types import ImageData
+                image_data = ImageData(
+                    id=image_id,
+                    data=img_bytes,
+                    media_type=media_type,
+                )
+                with store._lock:
+                    store._images[image_id] = image_data
+
+                self._logger.info("MatlabBridge", "image_loaded_from_disk", {
+                    "image_id": image_id,
+                    "file_path": str(img_file),
+                    "size_bytes": len(img_bytes),
+                })
+
+                return {
+                    "id": image_id,
+                    "data": b64.b64encode(img_bytes).decode("utf-8"),
+                    "media_type": media_type,
+                    "caption": "",
+                    "alt_text": "",
+                    "source_tool": "",
+                }
+            except Exception as e:
+                self._logger.warn("MatlabBridge", "disk_image_read_error", {
+                    "image_id": image_id,
+                    "file_path": str(img_file),
+                    "error": str(e),
+                })
+
+        return None
 
     def get_image_store_stats(self) -> Dict[str, Any]:
         """Get statistics about the ImageStore.
@@ -1536,6 +1666,172 @@ class MatlabBridge:
             return get_image_store().stats()
         except Exception:
             return {"count": 0, "total_bytes": 0, "oldest_age_seconds": 0}
+
+    def export_session_to_folder(self, tab_id: str) -> Dict[str, Any]:
+        """Export a chat session to a markdown file with images.
+
+        Creates a timestamped folder in logs/exports/ containing:
+        - conversation.md: The full conversation in markdown format
+        - images/: Subfolder with all images as PNG files
+
+        Args:
+            tab_id: ID of the tab/session to export
+
+        Returns:
+            Dict with:
+                - success: bool
+                - folder_path: str (relative path to export folder)
+                - error: str (error message if failed)
+        """
+        import base64
+        from datetime import datetime
+
+        try:
+            # Get session data
+            session_data = self._state.to_js(tab_id)
+            messages = session_data.get("messages", [])
+            tab_title = session_data.get("title", "Chat")
+
+            if not messages:
+                return {
+                    "success": False,
+                    "error": "No messages to export"
+                }
+
+            # Create export folder with timestamp
+            timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+            # Sanitize title for folder name
+            safe_title = "".join(c if c.isalnum() or c in " _-" else "_" for c in tab_title)
+            safe_title = safe_title.strip()[:50] or "Chat"
+            folder_name = f"{safe_title}_{timestamp}"
+
+            # Use project root for exports
+            project_root = Path(__file__).parent.parent.parent
+            export_dir = project_root / "logs" / "exports" / folder_name
+            images_dir = export_dir / "images"
+
+            # Create directories
+            export_dir.mkdir(parents=True, exist_ok=True)
+            images_dir.mkdir(exist_ok=True)
+
+            # Get ImageStore for fetching image data
+            from .media import get_image_store
+            image_store = get_image_store()
+
+            # Track image counter for filenames
+            image_counter = 0
+
+            # Build markdown content
+            md_lines = []
+            md_lines.append(f"# {tab_title}")
+            md_lines.append("")
+            export_time = datetime.now().strftime("%B %d, %Y, %I:%M %p")
+            md_lines.append(f"_Exported: {export_time}_")
+            md_lines.append("")
+            md_lines.append("---")
+            md_lines.append("")
+
+            for msg in messages:
+                role = msg.get("role", "unknown")
+                content = msg.get("content", "")
+                timestamp_ms = msg.get("timestamp", 0)
+                images = msg.get("images", [])
+
+                # Format timestamp
+                if timestamp_ms:
+                    msg_time = datetime.fromtimestamp(timestamp_ms / 1000 if timestamp_ms > 1e10 else timestamp_ms)
+                    time_str = msg_time.strftime("%I:%M:%S %p")
+                else:
+                    time_str = ""
+
+                # Role header
+                role_display = "User" if role == "user" else "Assistant"
+                md_lines.append(f"## {role_display}")
+                if time_str:
+                    md_lines.append(f"_{time_str}_")
+                md_lines.append("")
+
+                # Message content
+                md_lines.append(content)
+                md_lines.append("")
+
+                # Process images
+                for img_data in images:
+                    image_counter += 1
+                    image_filename = f"figure_{image_counter:03d}.png"
+                    image_path = images_dir / image_filename
+
+                    # Try to get image data
+                    image_bytes = None
+                    caption = img_data.get("caption", "")
+                    alt_text = img_data.get("alt_text", f"Figure {image_counter}")
+
+                    # Check if we have direct base64 data
+                    if "data" in img_data and img_data["data"]:
+                        try:
+                            image_bytes = base64.b64decode(img_data["data"])
+                        except Exception:
+                            pass
+
+                    # Or try to fetch from ImageStore by ID
+                    if not image_bytes and "id" in img_data:
+                        image_id = img_data["id"]
+                        stored_bytes = image_store.get_bytes(image_id)
+                        if stored_bytes:
+                            image_bytes = stored_bytes
+
+                    # Write image file if we have data
+                    if image_bytes:
+                        with open(image_path, "wb") as f:
+                            f.write(image_bytes)
+
+                        # Add markdown image reference
+                        md_lines.append(f"![{alt_text}](images/{image_filename})")
+                        if caption:
+                            md_lines.append(f"_{caption}_")
+                        md_lines.append("")
+
+                md_lines.append("---")
+                md_lines.append("")
+
+            # Write markdown file
+            md_path = export_dir / "conversation.md"
+            with open(md_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(md_lines))
+
+            # Return relative path from project root
+            relative_path = f"logs/exports/{folder_name}"
+
+            self._logger.info("MatlabBridge", "session_exported", {
+                "tab_id": tab_id,
+                "folder_path": relative_path,
+                "message_count": len(messages),
+                "image_count": image_counter,
+            })
+
+            return {
+                "success": True,
+                "folder_path": relative_path
+            }
+
+        except SessionError as e:
+            self._logger.warn("MatlabBridge", "export_session_error", {
+                "tab_id": tab_id,
+                "error": str(e)
+            })
+            return {
+                "success": False,
+                "error": str(e)
+            }
+        except Exception as e:
+            self._logger.error("MatlabBridge", "export_session_error", {
+                "tab_id": tab_id,
+                "error": str(e)
+            })
+            return {
+                "success": False,
+                "error": f"Export failed: {str(e)}"
+            }
 
     def handle_option_selected(
         self,
@@ -1704,36 +2000,307 @@ class MatlabBridge:
         """Set the API key in the environment."""
         if api_key:
             os.environ['ANTHROPIC_API_KEY'] = api_key
+            # Log with masked key for debugging (show format validation passed)
+            masked = api_key[:13] + '****' + api_key[-4:] if len(api_key) > 20 else '****'
+            self._logger.info("MatlabBridge", "api_key_set", {
+                "masked_key": masked,
+                "key_length": len(api_key),
+            })
         else:
             self.clear_api_key()
 
     def clear_api_key(self) -> None:
         """Remove the API key from the environment."""
-        if 'ANTHROPIC_API_KEY' in os.environ:
+        was_set = 'ANTHROPIC_API_KEY' in os.environ
+        if was_set:
             del os.environ['ANTHROPIC_API_KEY']
+            self._logger.info("MatlabBridge", "api_key_cleared", {
+                "was_set": True,
+            })
+
+    def set_oauth_token(self, token: str) -> None:
+        """Set OAuth token for subscription mode.
+
+        This token is used when authenticating via Claude Pro/Max subscription
+        instead of a direct API key.
+
+        Args:
+            token: The OAuth token string, or empty to clear
+        """
+        if token:
+            os.environ['CLAUDE_CODE_OAUTH_TOKEN'] = token
+            # Log with masked token for security
+            masked = token[:8] + '****' + token[-4:] if len(token) > 20 else '****'
+            self._logger.info("MatlabBridge", "oauth_token_set", {
+                "masked_token": masked,
+                "token_length": len(token),
+            })
+        else:
+            self.clear_oauth_token()
+
+    def clear_oauth_token(self) -> None:
+        """Remove OAuth token from environment."""
+        was_set = 'CLAUDE_CODE_OAUTH_TOKEN' in os.environ
+        if was_set:
+            del os.environ['CLAUDE_CODE_OAUTH_TOKEN']
+            self._logger.info("MatlabBridge", "oauth_token_cleared", {
+                "was_set": True,
+            })
+
+    def switch_auth_method(self, method: str, credentials: Optional[Dict] = None) -> Dict[str, Any]:
+        """Switch authentication method with hot-reload.
+
+        This is the core method for enabling auth hot-switching. It:
+        1. Clears ALL auth environment variables
+        2. Sets the correct env var for the new method
+        3. Reinitializes the SessionProcessor to pick up new auth
+
+        Args:
+            method: 'api_key' or 'subscription'
+            credentials: Optional dict with 'api_key' or 'oauth_token'
+
+        Returns:
+            Dict with:
+                - success: bool
+                - message: str describing result
+                - auth_info: current auth state after switch
+        """
+        result = {
+            'success': False,
+            'message': '',
+            'auth_info': {}
+        }
+
+        if method not in ('api_key', 'subscription'):
+            self._logger.error("MatlabBridge", "auth_switch_invalid_method", {
+                "method": method,
+                "valid_methods": ['api_key', 'subscription'],
+            })
+            result['message'] = f"Invalid auth method: {method}"
+            return result
+
+        credentials = credentials or {}
+
+        # Capture previous state for logging
+        previous_method = getattr(self, '_auth_method', 'subscription')
+        previous_has_api_key = bool(os.environ.get('ANTHROPIC_API_KEY'))
+        previous_has_oauth = bool(os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'))
+
+        self._logger.info("MatlabBridge", "auth_switch_started", {
+            "target_method": method,
+            "previous_method": previous_method,
+            "previous_has_api_key": previous_has_api_key,
+            "previous_has_oauth_token": previous_has_oauth,
+            "credentials_provided": {
+                "api_key": bool(credentials.get('api_key')),
+                "oauth_token": bool(credentials.get('oauth_token')),
+            },
+        })
+
+        try:
+            # Step 1: Clear ALL auth environment variables
+            self._logger.debug("MatlabBridge", "auth_switch_step", {
+                "step": 1,
+                "action": "clearing_all_auth_env_vars",
+            })
+            self.clear_api_key()
+            self.clear_oauth_token()
+
+            # Step 2: Set the appropriate env var for the new method
+            self._logger.debug("MatlabBridge", "auth_switch_step", {
+                "step": 2,
+                "action": "setting_new_credentials",
+                "method": method,
+            })
+
+            if method == 'api_key':
+                api_key = credentials.get('api_key', '')
+                if not api_key:
+                    self._logger.warn("MatlabBridge", "auth_switch_missing_credentials", {
+                        "method": method,
+                        "error": "API key required but not provided",
+                    })
+                    result['message'] = 'API key is required for api_key method'
+                    return result
+
+                # Validate format
+                validation = self.validate_api_key(api_key)
+                if not validation.get('valid', False):
+                    self._logger.warn("MatlabBridge", "auth_switch_validation_failed", {
+                        "method": method,
+                        "validation_message": validation.get('message', 'Unknown validation error'),
+                    })
+                    result['message'] = validation.get('message', 'Invalid API key format')
+                    return result
+
+                self.set_api_key(api_key)
+
+            elif method == 'subscription':
+                # For subscription mode, OAuth token is optional
+                # If not provided, Claude Agent SDK will use CLI-stored credentials
+                oauth_token = credentials.get('oauth_token', '')
+                if oauth_token:
+                    self.set_oauth_token(oauth_token)
+                    self._logger.info("MatlabBridge", "auth_switch_using_oauth_token", {
+                        "method": method,
+                    })
+                else:
+                    # Check if CLI auth is available
+                    cli_status = self.check_cli_auth_status()
+                    self._logger.info("MatlabBridge", "auth_switch_using_cli_auth", {
+                        "method": method,
+                        "cli_authenticated": cli_status.get('authenticated', False),
+                        "cli_email": cli_status.get('email', ''),
+                    })
+                    if not cli_status.get('authenticated', False):
+                        self._logger.warn("MatlabBridge", "auth_switch_cli_not_authenticated", {
+                            "method": method,
+                            "message": "CLI not authenticated - requests may fail",
+                        })
+
+            # Step 3: Update internal auth method state
+            self._logger.debug("MatlabBridge", "auth_switch_step", {
+                "step": 3,
+                "action": "updating_internal_state",
+                "method": method,
+            })
+            self._auth_method = method
+
+            # Step 4: Reinitialize the processor to pick up new auth
+            self._logger.debug("MatlabBridge", "auth_switch_step", {
+                "step": 4,
+                "action": "reinitializing_processor",
+            })
+            self._run_in_loop(self._reinitialize_processor_for_auth())
+
+            # Get updated auth info to return
+            result['auth_info'] = self.get_auth_info()
+            result['success'] = True
+            result['message'] = f"Switched to {method} authentication"
+
+            # Log final state
+            self._logger.info("MatlabBridge", "auth_switch_complete", {
+                "method": method,
+                "success": True,
+                "previous_method": previous_method,
+                "final_state": {
+                    "has_api_key": result['auth_info'].get('has_api_key', False),
+                    "has_oauth_token": result['auth_info'].get('has_oauth_token', False),
+                    "cli_authenticated": result['auth_info'].get('cli_authenticated', False),
+                },
+            })
+
+        except Exception as e:
+            import traceback
+            error_type = type(e).__name__
+            result['message'] = f"Auth switch failed: {str(e)}"
+            self._logger.error("MatlabBridge", "auth_switch_error", {
+                "method": method,
+                "previous_method": previous_method,
+                "error": str(e),
+                "error_type": error_type,
+                "traceback": traceback.format_exc(),
+                "env_state_at_error": {
+                    "has_api_key": bool(os.environ.get('ANTHROPIC_API_KEY')),
+                    "has_oauth_token": bool(os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')),
+                },
+            })
+
+        return result
+
+    async def _reinitialize_processor_for_auth(self) -> None:
+        """Stop the current processor and create a fresh instance for new auth.
+
+        This is necessary because SessionProcessor reads auth environment
+        variables at initialization time. To switch auth methods, we must
+        create a new processor instance after updating the env vars.
+        """
+        processor_was_running = self._processor_running
+        previous_agent = self._processor.current_agent_name if self._processor else None
+
+        self._logger.info("MatlabBridge", "processor_reinit_starting", {
+            "processor_was_running": processor_was_running,
+            "previous_agent": previous_agent,
+            "model": self._current_model,
+        })
+
+        # Stop current processor if running
+        if self._processor_running and self._processor:
+            try:
+                self._logger.debug("MatlabBridge", "processor_stopping", {
+                    "reason": "auth_switch",
+                })
+                await self._processor.stop()
+                self._logger.debug("MatlabBridge", "processor_stopped", {
+                    "success": True,
+                })
+            except Exception as e:
+                self._logger.warn("MatlabBridge", "processor_stop_warning", {
+                    "error": str(e),
+                    "error_type": type(e).__name__,
+                })
+            finally:
+                self._processor_running = False
+
+        # Create fresh processor - it will read new env vars on start
+        # We don't start it here; it starts lazily on first message
+        self._processor = SessionProcessor(model=self._current_model, extended_context=self._extended_context)
+
+        # Log the environment state the new processor will see
+        self._logger.info("MatlabBridge", "processor_reinitialized_for_auth", {
+            "model": self._current_model,
+            "processor_was_running": processor_was_running,
+            "env_state": {
+                "has_api_key": bool(os.environ.get('ANTHROPIC_API_KEY')),
+                "has_oauth_token": bool(os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')),
+            },
+            "note": "Processor will start lazily on first message",
+        })
 
     def validate_api_key(self, api_key: str) -> Dict[str, Any]:
         """Validate an API key format."""
         result = {'valid': False, 'message': '', 'tested': False}
 
         if not api_key:
+            self._logger.debug("MatlabBridge", "api_key_validation_failed", {
+                "reason": "empty_key",
+            })
             result['message'] = 'API key is empty'
             return result
 
         if not api_key.startswith('sk-ant-'):
+            self._logger.debug("MatlabBridge", "api_key_validation_failed", {
+                "reason": "invalid_prefix",
+                "expected_prefix": "sk-ant-",
+                "actual_prefix": api_key[:7] if len(api_key) >= 7 else api_key,
+            })
             result['message'] = 'API key should start with "sk-ant-"'
             return result
 
         if len(api_key) < 100:
+            self._logger.debug("MatlabBridge", "api_key_validation_failed", {
+                "reason": "too_short",
+                "key_length": len(api_key),
+                "min_length": 100,
+            })
             result['message'] = 'API key appears too short'
             return result
 
+        self._logger.debug("MatlabBridge", "api_key_validation_passed", {
+            "key_length": len(api_key),
+        })
         result['valid'] = True
         result['message'] = 'API key format is valid'
         return result
 
     def check_cli_auth_status(self) -> Dict[str, Any]:
-        """Check the authentication status of the Claude CLI."""
+        """Check the authentication status of the Claude CLI.
+
+        Note: The `claude auth status` command can timeout when called from subprocess,
+        especially from within MATLAB's Python environment. In this case, we fall back
+        to checking for credential files directly, as the Claude Agent SDK has its own
+        internal auth mechanism that doesn't rely on calling the CLI.
+        """
         import subprocess
         from pathlib import Path
 
@@ -1742,7 +2309,8 @@ class MatlabBridge:
             'email': '',
             'method': '',
             'message': 'Not authenticated',
-            'cli_installed': False
+            'cli_installed': False,
+            'check_method': 'cli_command',  # Track how we determined auth status
         }
 
         claude_path = self._find_claude_cli()
@@ -1759,11 +2327,13 @@ class MatlabBridge:
             return result
 
         try:
+            # Use a shorter timeout since we have a fallback
             proc = subprocess.run(
                 [claude_path, 'auth', 'status'],
                 capture_output=True,
                 text=True,
-                timeout=10
+                timeout=5,
+                env={**os.environ, 'NO_COLOR': '1'}  # Disable colors for parsing
             )
 
             output = proc.stdout + proc.stderr
@@ -1783,9 +2353,56 @@ class MatlabBridge:
                 result['message'] = 'Not logged in. Click "Login with Claude" to authenticate.'
 
         except subprocess.TimeoutExpired:
-            result['message'] = 'CLI check timed out.'
+            # CLI command timed out - this is common in subprocess environments
+            # Fall back to checking for credential indicators
+            result['check_method'] = 'file_presence'
+            result = self._check_cli_auth_by_files(result, claude_dir)
+
         except Exception as e:
-            result['message'] = f'Error: {str(e)[:50]}'
+            # On any error, try the file-based fallback
+            result['check_method'] = 'file_presence_fallback'
+            result = self._check_cli_auth_by_files(result, claude_dir)
+            if not result['authenticated']:
+                result['message'] = f'Auth check error: {str(e)[:50]}'
+
+        return result
+
+    def _check_cli_auth_by_files(self, result: Dict[str, Any], claude_dir) -> Dict[str, Any]:
+        """Fallback auth check by examining Claude config files.
+
+        When `claude auth status` times out, we can infer authentication status
+        by checking for files that indicate successful prior authentication.
+        The Claude Agent SDK will use these same credentials.
+        """
+        from pathlib import Path
+
+        # Check for indicators that suggest prior successful authentication:
+        # 1. session-env directory with recent files (active sessions)
+        # 2. history.jsonl with content (prior usage)
+        # 3. stats-cache.json (usage stats require auth)
+
+        session_env = claude_dir / 'session-env'
+        history_file = claude_dir / 'history.jsonl'
+        stats_cache = claude_dir / 'stats-cache.json'
+
+        has_sessions = session_env.exists() and any(session_env.iterdir())
+        has_history = history_file.exists() and history_file.stat().st_size > 0
+        has_stats = stats_cache.exists() and stats_cache.stat().st_size > 0
+
+        if has_sessions or has_history or has_stats:
+            # Files indicate prior successful authentication
+            # The Claude Agent SDK should be able to authenticate
+            result['authenticated'] = True
+            result['method'] = 'inferred'
+            result['message'] = 'Auth detected (CLI check timed out, inferred from config files)'
+
+            self._logger.debug("MatlabBridge", "cli_auth_inferred", {
+                "has_sessions": has_sessions,
+                "has_history": has_history,
+                "has_stats": has_stats,
+            })
+        else:
+            result['message'] = 'No authentication detected. Click "Login with Claude" to authenticate.'
 
         return result
 
@@ -1796,7 +2413,9 @@ class MatlabBridge:
             'cli_authenticated': False,
             'cli_email': '',
             'has_api_key': False,
-            'api_key_masked': ''
+            'api_key_masked': '',
+            'has_oauth_token': False,
+            'oauth_token_masked': ''
         }
 
         cli_status = self.check_cli_auth_status()
@@ -1811,7 +2430,237 @@ class MatlabBridge:
             else:
                 info['api_key_masked'] = '****'
 
+        oauth_token = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', '')
+        if oauth_token:
+            info['has_oauth_token'] = True
+            if len(oauth_token) > 20:
+                info['oauth_token_masked'] = oauth_token[:8] + '****' + oauth_token[-4:]
+            else:
+                info['oauth_token_masked'] = '****'
+
         return info
+
+    def test_auth_connection(self, make_api_call: bool = True) -> Dict[str, Any]:
+        """Test the current authentication configuration.
+
+        This diagnostic method verifies that authentication is properly configured
+        and optionally makes a real API call to confirm it works.
+
+        Args:
+            make_api_call: If True, makes a minimal API call to test auth
+
+        Returns:
+            Dict with:
+                - success: bool - Whether auth appears to be working
+                - auth_method: str - Current method ('api_key' or 'subscription')
+                - env_state: dict - Current environment variable state
+                - cli_status: dict - CLI authentication status
+                - api_test: dict - Result of API test (if make_api_call=True)
+                - diagnosis: str - Human-readable diagnosis
+                - recommendations: list - Suggested fixes if issues found
+        """
+        import time
+
+        result = {
+            'success': False,
+            'auth_method': self.get_auth_method(),
+            'env_state': {
+                'ANTHROPIC_API_KEY': bool(os.environ.get('ANTHROPIC_API_KEY')),
+                'CLAUDE_CODE_OAUTH_TOKEN': bool(os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')),
+                'api_key_length': len(os.environ.get('ANTHROPIC_API_KEY', '')),
+                'oauth_token_length': len(os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', '')),
+            },
+            'cli_status': {},
+            'api_test': {
+                'performed': False,
+                'success': False,
+                'response_time_ms': 0,
+                'error': '',
+                'model_used': '',
+            },
+            'diagnosis': '',
+            'recommendations': [],
+        }
+
+        self._logger.info("MatlabBridge", "auth_test_started", {
+            "auth_method": result['auth_method'],
+            "make_api_call": make_api_call,
+            "env_state": result['env_state'],
+        })
+
+        # Check CLI status
+        cli_status = self.check_cli_auth_status()
+        result['cli_status'] = {
+            'authenticated': cli_status.get('authenticated', False),
+            'email': cli_status.get('email', ''),
+            'cli_installed': cli_status.get('cli_installed', False),
+            'message': cli_status.get('message', ''),
+            'check_method': cli_status.get('check_method', 'unknown'),
+        }
+
+        # Analyze current state
+        auth_method = result['auth_method']
+        has_api_key = result['env_state']['ANTHROPIC_API_KEY']
+        has_oauth = result['env_state']['CLAUDE_CODE_OAUTH_TOKEN']
+        cli_authenticated = result['cli_status']['authenticated']
+        cli_check_method = result['cli_status']['check_method']
+
+        # Diagnose configuration
+        if auth_method == 'api_key':
+            if has_api_key:
+                result['diagnosis'] = 'API Key mode: API key is set in environment'
+                if has_oauth:
+                    result['recommendations'].append(
+                        'OAuth token is also set - this is unnecessary in API key mode'
+                    )
+            else:
+                result['diagnosis'] = 'API Key mode: NO API key found in environment!'
+                result['recommendations'].append(
+                    'Enter and validate an API key in the Authentication settings'
+                )
+
+        elif auth_method == 'subscription':
+            if has_oauth:
+                result['diagnosis'] = 'Subscription mode: Using OAuth token from environment'
+            elif cli_authenticated:
+                if cli_check_method == 'inferred':
+                    # Auth was inferred from files because CLI command timed out
+                    result['diagnosis'] = 'Subscription mode: SDK credentials detected'
+                    result['recommendations'].append(
+                        'Auth detected via config files (CLI check timed out)'
+                    )
+                else:
+                    result['diagnosis'] = 'Subscription mode: Using CLI-stored credentials'
+                    if result['cli_status']['email']:
+                        result['recommendations'].append(
+                            f'Authenticated as: {result["cli_status"]["email"]}'
+                        )
+            else:
+                result['diagnosis'] = 'Subscription mode: No credentials detected'
+                result['recommendations'].append(
+                    'Click "Login with Claude" to authenticate via browser'
+                )
+
+            if has_api_key:
+                result['recommendations'].append(
+                    'API key is also set - this will be ignored in subscription mode'
+                )
+
+        # Perform API test if requested
+        if make_api_call:
+            result['api_test']['performed'] = True
+            start_time = time.time()
+
+            try:
+                # Use a minimal prompt to test auth
+                test_prompt = "Say 'Auth test successful' and nothing else."
+
+                self._logger.debug("MatlabBridge", "auth_test_api_call_starting", {
+                    "model": self._current_model,
+                })
+
+                # We need to make a synchronous call for testing
+                # Use the processor to make a quick query
+                if not self._processor:
+                    self._processor = SessionProcessor(model=self._current_model, extended_context=self._extended_context)
+
+                # Start processor if needed (this is where auth is actually used)
+                async def test_query():
+                    if not self._processor_running:
+                        from .agent import Agent
+                        agent_name = Agent.default_name()
+                        if agent_name:
+                            await self._processor.start(agent_name)
+                            self._processor_running = True
+
+                    # Make a minimal query
+                    response_text = ""
+                    async for content in self._processor.query(test_prompt):
+                        if content.get('type') == 'text':
+                            response_text += content.get('text', '')
+                        # Stop after getting some response
+                        if len(response_text) > 10:
+                            break
+                    return response_text
+
+                response = self._run_in_loop(test_query(), timeout=30.0)
+
+                elapsed_ms = int((time.time() - start_time) * 1000)
+                result['api_test']['response_time_ms'] = elapsed_ms
+                result['api_test']['success'] = True
+                result['api_test']['model_used'] = self._current_model
+                result['api_test']['response_preview'] = response[:100] if response else ''
+
+                result['success'] = True
+                result['diagnosis'] += f' - API call succeeded ({elapsed_ms}ms)'
+
+                self._logger.info("MatlabBridge", "auth_test_api_success", {
+                    "response_time_ms": elapsed_ms,
+                    "model": self._current_model,
+                    "auth_method": auth_method,
+                })
+
+            except Exception as e:
+                elapsed_ms = int((time.time() - start_time) * 1000)
+                result['api_test']['response_time_ms'] = elapsed_ms
+                result['api_test']['error'] = str(e)
+
+                error_str = str(e).lower()
+
+                # Provide specific recommendations based on error
+                if 'authentication' in error_str or 'unauthorized' in error_str or '401' in error_str:
+                    result['diagnosis'] += ' - API call FAILED: Authentication error!'
+                    if auth_method == 'api_key':
+                        result['recommendations'].append(
+                            'API key may be invalid or expired. Try re-entering it.'
+                        )
+                    else:
+                        result['recommendations'].append(
+                            'Subscription auth failed. Try logging in again with "Login with Claude".'
+                        )
+                elif 'credit' in error_str or 'billing' in error_str or '402' in error_str:
+                    result['diagnosis'] += ' - API call FAILED: Billing/credit issue'
+                    result['recommendations'].append(
+                        'Check your Anthropic account for billing status or credit balance.'
+                    )
+                elif 'rate' in error_str or '429' in error_str:
+                    result['diagnosis'] += ' - API call FAILED: Rate limited'
+                    result['recommendations'].append(
+                        'Rate limited - wait a moment and try again.'
+                    )
+                elif 'timeout' in error_str:
+                    result['diagnosis'] += ' - API call FAILED: Request timed out'
+                    result['recommendations'].append(
+                        'Network issue or API is slow. Try again.'
+                    )
+                else:
+                    result['diagnosis'] += f' - API call FAILED: {str(e)[:100]}'
+                    result['recommendations'].append(
+                        'Check the logs for more details about the error.'
+                    )
+
+                self._logger.warn("MatlabBridge", "auth_test_api_failed", {
+                    "error": str(e),
+                    "error_type": type(e).__name__,
+                    "response_time_ms": elapsed_ms,
+                    "auth_method": auth_method,
+                })
+
+        else:
+            # No API call - just report config status
+            if auth_method == 'api_key' and has_api_key:
+                result['success'] = True
+            elif auth_method == 'subscription' and (has_oauth or cli_authenticated):
+                result['success'] = True
+
+        self._logger.info("MatlabBridge", "auth_test_complete", {
+            "success": result['success'],
+            "auth_method": auth_method,
+            "diagnosis": result['diagnosis'],
+            "recommendations_count": len(result['recommendations']),
+        })
+
+        return result
 
     def start_cli_login(self) -> Dict[str, Any]:
         """Start the Claude CLI login process."""

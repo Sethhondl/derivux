@@ -26,8 +26,33 @@ import sys
 import tempfile
 import traceback
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
+
+# MATLAB code for figure suppression
+FIGURE_SUPPRESSION_CODE = """\
+set(0, 'DefaultFigureCreateFcn', @(fig,~) set(fig, 'Visible', 'off'));
+set(0, 'DefaultFigureVisible', 'off');
+"""
+
+TIMER_START_CODE = """\
+derivux_vis_timer_ = timer('ExecutionMode', 'fixedRate', ...
+    'Period', 0.05, 'Tag', 'derivux_vis_guard', ...
+    'TimerFcn', @(~,~) arrayfun(@(f) set(f, 'Visible', 'off'), ...
+        findall(groot, 'Type', 'figure', 'Visible', 'on', ...
+        '-not', 'Name', 'Derivux')));
+start(derivux_vis_timer_);
+"""
+
+TIMER_STOP_CODE = """\
+try
+    derivux_timers_ = timerfindall('Tag', 'derivux_vis_guard');
+    if ~isempty(derivux_timers_)
+        stop(derivux_timers_); delete(derivux_timers_);
+    end
+    clear derivux_vis_timer_ derivux_timers_;
+catch; end
+"""
 
 
 def log_structured(level: str, event: str, data: Optional[Dict[str, Any]] = None) -> None:
@@ -46,7 +71,7 @@ def log_structured(level: str, event: str, data: Optional[Dict[str, Any]] = None
         "component": "Worker",
         "event": event,
         "data": data or {},
-        "timestamp": datetime.utcnow().isoformat() + "Z"
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     }
     print(f"LOG:{json.dumps(msg)}", file=sys.stderr, flush=True)
 
@@ -69,6 +94,11 @@ def log_warn(event: str, data: Optional[Dict[str, Any]] = None) -> None:
 def log_error(event: str, data: Optional[Dict[str, Any]] = None) -> None:
     """Log an error message."""
     log_structured("error", event, data)
+
+
+def _setup_figure_suppression(engine) -> None:
+    """Install CreateFcn + DefaultFigureVisible to suppress all figure popups."""
+    engine.evalc(FIGURE_SUPPRESSION_CODE, nargout=0)
 
 
 def run_worker():
@@ -124,7 +154,7 @@ def run_worker():
                         continue
 
                 # Suppress figure pop-ups globally for this session
-                engine.evalc("set(0, 'DefaultFigureVisible', 'off')", nargout=0)
+                _setup_figure_suppression(engine)
 
                 log_info("connected", {"session": session_name})
                 send_response({
@@ -141,19 +171,57 @@ def run_worker():
 
                 code = cmd.get("code", "")
                 capture_figures = cmd.get("capture_figures", False)
+                resolution = cmd.get("resolution", 300)
+
+                # Re-assert figure suppression before each execution
+                try:
+                    _setup_figure_suppression(engine)
+                except Exception:
+                    pass
+
+                # Start visibility guard timer
+                timer_started = False
+                try:
+                    engine.evalc(TIMER_START_CODE, nargout=0)
+                    timer_started = True
+                except Exception:
+                    log_warn("timer_start_failed", {})
 
                 # Execute code and capture output
                 try:
                     output = engine.evalc(code, nargout=1)
                 except Exception as exec_err:
                     log_error("code_execution_failed", {"error": str(exec_err)})
+                    if timer_started:
+                        try:
+                            engine.evalc(TIMER_STOP_CODE, nargout=0)
+                        except Exception:
+                            pass
                     send_error(request_id, str(exec_err))
                     continue
+
+                # Stop timer
+                if timer_started:
+                    try:
+                        engine.evalc(TIMER_STOP_CODE, nargout=0)
+                    except Exception:
+                        pass
+
+                # Force any remaining visible figures invisible
+                try:
+                    engine.evalc("""
+                        derivux_open_ = findall(groot, 'Type', 'figure', ...
+                            'Visible', 'on', '-not', 'Name', 'Derivux');
+                        arrayfun(@(f) set(f, 'Visible', 'off'), derivux_open_);
+                        clear derivux_open_;
+                    """, nargout=0)
+                except Exception:
+                    pass
 
                 # Capture figures if requested
                 figures = []
                 if capture_figures:
-                    figures = capture_matlab_figures(engine)
+                    figures = capture_matlab_figures(engine, resolution)
 
                 log_debug("execute_complete", {
                     "output_length": len(output) if output else 0,
@@ -214,7 +282,11 @@ def run_worker():
                 })
 
             elif cmd_type == "quit":
-                # Graceful shutdown
+                # Graceful shutdown - clean up any stale visibility guard timers
+                try:
+                    engine.evalc(TIMER_STOP_CODE, nargout=0)
+                except Exception:
+                    pass
                 log_info("shutdown", {})
                 send_response({
                     "request_id": request_id,
@@ -240,7 +312,7 @@ def run_worker():
             pass
 
 
-def capture_matlab_figures(engine) -> List[Dict[str, Any]]:
+def capture_matlab_figures(engine, resolution: int = 300) -> List[Dict[str, Any]]:
     """Capture all MATLAB figures as PNG images.
 
     Uses exportgraphics() which works for both traditional figures
@@ -249,6 +321,7 @@ def capture_matlab_figures(engine) -> List[Dict[str, Any]]:
 
     Args:
         engine: Connected MATLAB engine instance
+        resolution: Image resolution in DPI (72-600). Default 300.
 
     Returns:
         List of figure data dicts with file_path, media_type, etc.
@@ -280,6 +353,17 @@ def capture_matlab_figures(engine) -> List[Dict[str, Any]]:
 
         log_info("capturing_figures", {"count": num_figs})
 
+        # Defense-in-depth: Force all captured figures invisible
+        # Handles user code that explicitly called figure('Visible','on')
+        try:
+            engine.evalc("""
+                for derivux_i_ = 1:length(derivux_fig_handles_)
+                    set(derivux_fig_handles_(derivux_i_), 'Visible', 'off');
+                end
+            """, nargout=0)
+        except Exception:
+            log_warn("force_invisible_failed", {})
+
         for fig_number in range(1, num_figs + 1):
             try:
                 # Extract figure title/name for caption
@@ -298,13 +382,30 @@ def capture_matlab_figures(engine) -> List[Dict[str, Any]]:
                 with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
                     temp_path = f.name
 
+                # Per-figure defense: ensure invisible before rendering
+                try:
+                    engine.evalc(
+                        f"set(derivux_fig_handles_({fig_number}), 'Visible', 'off')",
+                        nargout=0
+                    )
+                except Exception:
+                    pass
+
                 # Use exportgraphics() - works for both figures AND uifigures
                 engine.evalc("drawnow", nargout=0)
                 engine.evalc(
                     f"exportgraphics(derivux_fig_handles_({fig_number}), "
-                    f"'{temp_path}', 'Resolution', 150)",
+                    f"'{temp_path}', 'Resolution', {resolution})",
                     nargout=0
                 )
+
+                # Check for suspiciously small images (blank PNGs are typically <2KB)
+                file_size = os.path.getsize(temp_path)
+                if file_size < 2048:
+                    log_warn("possible_blank_image", {
+                        "figure_number": fig_number,
+                        "file_size": file_size,
+                    })
 
                 figure_data = {
                     "type": "image",
@@ -313,6 +414,8 @@ def capture_matlab_figures(engine) -> List[Dict[str, Any]]:
                     "source_tool": "matlab_execute",
                     "figure_number": fig_number
                 }
+                if file_size < 2048:
+                    figure_data["warning"] = "Image may be blank (file size < 2KB)"
                 if caption:
                     figure_data["caption"] = caption
                     figure_data["alt_text"] = f"MATLAB figure: {caption}"
@@ -338,6 +441,12 @@ def capture_matlab_figures(engine) -> List[Dict[str, Any]]:
                     "figure_number": fig_number,
                     "error": str(fig_err)
                 })
+                # Clean up temp file if it was created before the failure
+                try:
+                    if temp_path and os.path.exists(temp_path):
+                        os.unlink(temp_path)
+                except (OSError, UnboundLocalError):
+                    pass
 
         # Clean up temporary variable
         try:

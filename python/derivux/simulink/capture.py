@@ -4,11 +4,15 @@ Provides tools for capturing Simulink diagrams:
 - PNG/PDF/SVG image export
 - Web View export (interactive HTML)
 - Block highlighting for emphasis
+- Automatic screenshot capture for model modifications
 
 Web View is particularly useful because it:
 - Works in headless mode (no GUI required)
 - Creates interactive, navigable diagrams
 - Includes hyperlinks between subsystems
+
+The capture_simulink_screenshot() utility function enables other Simulink
+tools to capture diagrams automatically after modifications.
 """
 
 import base64
@@ -20,8 +24,188 @@ from typing import Any, Dict, List, Optional
 from ..tool.base import Tool, ToolResult, ToolCategory, ParameterDef
 from ..tool.context import ToolContext
 from ..engine.errors import SimulinkExportError
+from ..image_queue import push_image
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_model_name(model_path: str) -> str:
+    """Extract the model name from a path or model name.
+
+    Handles:
+    - Full paths: /path/to/model.slx -> model
+    - Model names: myModel -> myModel
+    - Paths with extension: model.slx -> model
+
+    Args:
+        model_path: Full path, relative path, or model name
+
+    Returns:
+        Just the model name without path or extension
+    """
+    # Get the base name (removes directory path)
+    base = os.path.basename(model_path) if '/' in model_path or '\\' in model_path else model_path
+    # Remove .slx or .mdl extension if present
+    if base.endswith('.slx') or base.endswith('.mdl'):
+        base = os.path.splitext(base)[0]
+    return base
+
+
+async def capture_simulink_screenshot(
+    ctx: ToolContext,
+    model: str,
+    subsystem: str = "",
+    resolution: int = 300,
+    caption: str = ""
+) -> Optional[Dict[str, Any]]:
+    """Capture a Simulink model/subsystem screenshot and push to image queue.
+
+    This utility function enables automatic screenshot capture from other
+    Simulink tools (e.g., after modifications or layout changes). It uses
+    headless capture via load_system + print, never opening the GUI.
+
+    Args:
+        ctx: Tool context with engine access
+        model: Model name or path (path will be normalized to name)
+        subsystem: Optional subsystem path to capture (captures model root if empty)
+        resolution: Image resolution in DPI (default 300)
+        caption: Optional caption for the image
+
+    Returns:
+        Image dict if successful (also pushed to queue), None on failure
+
+    Example:
+        # After adding a block
+        await capture_simulink_screenshot(ctx, "myModel", caption="Added Gain block")
+
+        # Capture a specific subsystem
+        await capture_simulink_screenshot(ctx, "myModel", "myModel/Controller")
+
+        # Full path is also supported (model name extracted automatically)
+        await capture_simulink_screenshot(ctx, "/path/to/myModel.slx")
+    """
+    if not ctx.engine:
+        logger.warning("Cannot capture screenshot: no engine connection")
+        return None
+
+    # Extract model name from path if necessary
+    # load_system accepts paths, but print -s requires just the model name
+    model_name = _extract_model_name(model)
+    logger.debug(f"Capturing screenshot: model={model_name} (from {model})")
+
+    target = subsystem if subsystem else model_name
+    safe_target = target.replace("'", "''")
+    safe_model = model.replace("'", "''")  # Keep original for load_system (supports paths)
+
+    # Create temp file for capture
+    with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+        tmp_path = tmp.name
+    safe_path = tmp_path.replace("'", "''")
+
+    try:
+        # Ensure model is loaded (headless - no GUI)
+        await ctx.engine.execute(f"load_system('{safe_model}');", capture_figures=False, timeout=60.0)
+
+        # Headless capture strategy:
+        # 1. Model is already loaded via load_system (no GUI)
+        # 2. 'update' compiles the diagram, initializing mask icons and
+        #    block parameters so text labels render in the print output
+        # 3. print('-s...') captures the diagram at the requested DPI
+        #
+        # NOTE: Do NOT use open_system() — it opens the Simulink editor GUI
+        exec_result = await ctx.engine.execute(f"""
+            try
+                % Compile diagram to initialize mask icons and block text
+                set_param('{model_name}', 'SimulationCommand', 'update');
+            catch
+                % Update may fail if workspace variables are missing — that's OK
+            end
+
+            try
+                print('-s{safe_target}', '-dpng', '-r{resolution}', '{safe_path}');
+                disp('CAPTURE_SUCCESS');
+            catch ME
+                disp(['CAPTURE_ERROR: ' ME.message]);
+            end
+        """, capture_figures=False, timeout=30.0)
+
+        if not exec_result.success:
+            logger.warning(f"Screenshot capture execution failed: {exec_result.error}")
+            return None
+
+        result = exec_result.output
+        if "CAPTURE_ERROR" in result:
+            logger.warning(f"Screenshot capture failed: {result}")
+            return None
+
+        # Read and encode the captured image
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            logger.warning("Screenshot capture produced empty file")
+            return None
+
+        file_size = os.path.getsize(tmp_path)
+        if file_size < 2048:
+            logger.warning("Screenshot may be blank (file size %d bytes < 2KB): %s", file_size, target)
+
+        with open(tmp_path, 'rb') as f:
+            image_data = f.read()
+
+        base64_image = base64.b64encode(image_data).decode('utf-8')
+
+        # Build image dict compatible with push_image
+        image_dict = {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": base64_image
+            },
+            "source_tool": "simulink_capture",
+            "alt_text": caption or f"Simulink diagram: {target}"
+        }
+
+        if caption:
+            image_dict["caption"] = caption
+
+        # Push to image queue for UI display
+        push_image(image_dict)
+
+        logger.info(f"Screenshot pushed to queue: {target}, size={len(image_data)} bytes")
+        return image_dict
+
+    except Exception as e:
+        logger.warning(f"Screenshot capture error: {e}")
+        logger.exception("Full traceback:")
+        return None
+
+    finally:
+        # Cleanup temp file
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def get_parent_subsystem(block_path: str) -> str:
+    """Extract parent subsystem from a block path.
+
+    For nested blocks like 'model/Subsystem/Block', returns 'model/Subsystem'.
+    For top-level blocks like 'model/Block', returns 'model'.
+
+    Args:
+        block_path: Full block path (e.g., 'myModel/Subsystem/Gain1')
+
+    Returns:
+        Parent path (e.g., 'myModel/Subsystem')
+    """
+    parts = block_path.split('/')
+    if len(parts) <= 2:
+        # Top-level block, return model name
+        return parts[0]
+    else:
+        # Nested block, return parent subsystem
+        return '/'.join(parts[:-1])
 
 
 class SimulinkCaptureTool(Tool):
@@ -66,7 +250,7 @@ class SimulinkCaptureTool(Tool):
             description="Image resolution in DPI (for png/pdf)",
             type="integer",
             required=False,
-            default=150
+            default=300
         ),
         "highlight_blocks": ParameterDef(
             name="highlight_blocks",
@@ -81,7 +265,7 @@ class SimulinkCaptureTool(Tool):
         model = args.get("model", "")
         subsystem = args.get("subsystem", "")
         fmt = args.get("format", "png")
-        resolution = args.get("resolution", 150)
+        resolution = args.get("resolution", 300)
         highlight_blocks = args.get("highlight_blocks", [])
 
         if not model:
@@ -94,7 +278,7 @@ class SimulinkCaptureTool(Tool):
         ctx.report_progress(0, 100, "Loading model...")
 
         # Ensure model is loaded
-        await ctx.engine.eval(f"load_system('{safe_model}');", timeout=30.0)
+        await ctx.engine.execute(f"load_system('{safe_model}');", capture_figures=False, timeout=60.0)
 
         # Apply highlighting if requested
         if highlight_blocks:
@@ -123,13 +307,13 @@ class SimulinkCaptureTool(Tool):
         for block in blocks:
             safe_block = block.replace("'", "''")
             try:
-                await ctx.engine.eval(f"""
+                await ctx.engine.execute(f"""
                     try
                         set_param('{safe_block}', 'BackgroundColor', 'yellow');
                         set_param('{safe_block}', 'ForegroundColor', 'red');
                     catch
                     end
-                """, capture_output=False, timeout=5.0)
+                """, capture_figures=False, timeout=5.0)
             except Exception:
                 pass  # Best effort
 
@@ -142,13 +326,13 @@ class SimulinkCaptureTool(Tool):
         for block in blocks:
             safe_block = block.replace("'", "''")
             try:
-                await ctx.engine.eval(f"""
+                await ctx.engine.execute(f"""
                     try
                         set_param('{safe_block}', 'BackgroundColor', 'white');
                         set_param('{safe_block}', 'ForegroundColor', 'black');
                     catch
                     end
-                """, capture_output=False, timeout=5.0)
+                """, capture_figures=False, timeout=5.0)
             except Exception:
                 pass
 
@@ -161,6 +345,9 @@ class SimulinkCaptureTool(Tool):
     ) -> ToolResult:
         """Capture as PNG, PDF, or SVG."""
         safe_target = target.replace("'", "''")
+        # Extract model name for set_param (target could be "model" or "model/Subsystem")
+        model_name = target.split('/')[0]
+        safe_model_name = model_name.replace("'", "''")
 
         # Create temp file
         with tempfile.NamedTemporaryFile(suffix=f'.{fmt}', delete=False) as tmp:
@@ -168,24 +355,35 @@ class SimulinkCaptureTool(Tool):
 
         safe_path = tmp_path.replace("'", "''")
 
-        device_map = {
-            "png": f"-dpng -r{resolution}",
-            "pdf": f"-dpdf -r{resolution}",
-            "svg": "-dsvg"
-        }
-        device = device_map.get(fmt, "-dpng -r150")
+        # Build device arguments - must be separate args for MATLAB print()
+        if fmt == "svg":
+            device_args = "'-dsvg'"
+        else:
+            device_args = f"'-d{fmt}', '-r{resolution}'"
 
         try:
-            result = await ctx.engine.eval(f"""
+            # Headless capture: compile diagram then print
+            # NOTE: Do NOT use open_system() — it opens the Simulink editor GUI
+            exec_result = await ctx.engine.execute(f"""
                 try
-                    % Use print for diagram capture
-                    print('-s{safe_target}', '{device}', '{safe_path}');
+                    % Compile diagram to initialize mask icons and block text
+                    set_param('{safe_model_name}', 'SimulationCommand', 'update');
+                catch
+                    % Update may fail if workspace variables are missing — that's OK
+                end
+
+                try
+                    print('-s{safe_target}', {device_args}, '{safe_path}');
                     disp('Capture successful');
                 catch ME
                     disp(['Error: ' ME.message]);
                 end
-            """, capture_output=True, timeout=30.0)
+            """, capture_figures=False, timeout=30.0)
 
+            if not exec_result.success:
+                return ToolResult.error(f"Capture execution failed: {exec_result.error}")
+
+            result = exec_result.output
             if "Error:" in result:
                 return ToolResult.error(f"Capture failed: {result}")
 
@@ -235,7 +433,7 @@ class SimulinkCaptureTool(Tool):
         with tempfile.TemporaryDirectory() as tmp_dir:
             safe_dir = tmp_dir.replace("'", "''")
 
-            result = await ctx.engine.eval(f"""
+            exec_result = await ctx.engine.execute(f"""
                 try
                     % Check if slreportgen is available
                     if ~exist('slreportgen.webview', 'file')
@@ -260,8 +458,12 @@ class SimulinkCaptureTool(Tool):
                         disp(['Error: ' ME.message]);
                     end
                 end
-            """, timeout=60.0)
+            """, capture_figures=False, timeout=60.0)
 
+            if not exec_result.success:
+                return ToolResult.error(f"Web View export failed: {exec_result.error}")
+
+            result = exec_result.output
             if "FALLBACK_HTML" in result:
                 # Create a simple fallback
                 return await self._capture_fallback_html(safe_target, ctx)

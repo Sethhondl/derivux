@@ -1,0 +1,141 @@
+# Model Validation Workflow
+# Compare Simulink models to experimental/reference data
+#
+# This workflow guides engineers through validating their simulation models
+# against real-world or reference data, ensuring the model accurately
+# represents the physical system.
+
+name: Model Validation
+description: >
+  Validate a Simulink model by comparing its outputs to experimental
+  or reference data. Includes automatic error metrics computation
+  and suggestions for model improvement.
+
+trigger_phrases:
+  - "validate model"
+  - "validate my model"
+  - "compare to data"
+  - "compare model to data"
+  - "model vs experiment"
+  - "model versus data"
+  - "check model accuracy"
+  - "verify model"
+  - "model validation"
+
+agent: simulink
+
+workflow:
+  - step: gather_inputs
+    description: Identify the model and reference data to compare
+    question_group:
+      text: What type of reference data do you have?
+      header: Data Type
+      options:
+        - id: mat_file
+          label: MAT file
+          description: Data stored in a MATLAB .mat file
+        - id: workspace
+          label: Workspace variables
+          description: Data already loaded in MATLAB workspace
+        - id: csv
+          label: CSV/Excel file
+          description: Data in spreadsheet format
+        - id: logged_data
+          label: Simulink logged data
+          description: Previously logged simulation data
+    prompts:
+      - "Ask the user which Simulink model to validate"
+      - "Determine where the reference/experimental data is located"
+      - "Identify which signals/outputs to compare"
+    auto_actions:
+      - "Query the Simulink model structure to understand available outputs"
+      - "List workspace variables if data source is workspace"
+
+  - step: prepare_comparison
+    description: Load data and align time bases
+    prompts:
+      - "Load the experimental/reference data into the workspace"
+      - "Check that time vectors are compatible (same range, similar sampling)"
+      - "Identify corresponding signals between model and data"
+    auto_actions:
+      - "Load experimental data into workspace"
+      - "Display time range of experimental data"
+      - "Configure model inputs to match test conditions"
+    checkpoints:
+      - check: data_loaded
+        description: Reference data loaded successfully
+      - check: time_alignment
+        description: Time vectors are compatible
+
+  - step: run_simulation
+    description: Execute the simulation with matching conditions
+    prompts:
+      - "Set simulation time to match experimental data range"
+      - "Configure any input signals from experimental data"
+      - "Run the simulation and capture outputs"
+    auto_actions:
+      - "Configure simulation stop time to match data duration"
+      - "Run simulation with sim() command"
+      - "Extract logged output signals"
+    checkpoints:
+      - check: simulation_complete
+        description: Simulation ran without errors
+
+  - step: compare_results
+    description: Compute error metrics and create comparison plots
+    prompts:
+      - "Calculate RMSE between model and experimental data"
+      - "Calculate normalized/percentage error"
+      - "Identify regions of largest discrepancy"
+    auto_actions:
+      - "Interpolate data to common time base if needed"
+      - "Compute RMSE for each output signal"
+      - "Compute maximum absolute error"
+      - "Compute correlation coefficient"
+    checkpoints:
+      - check: rmse
+        threshold: 10
+        unit: "%"
+        comparison: "<="
+        description: "RMSE should be less than 10% of signal range"
+      - check: correlation
+        threshold: 0.9
+        comparison: ">="
+        description: "Correlation coefficient should be at least 0.9"
+
+  - step: visualize
+    description: Create comparison plots
+    prompts:
+      - "Create time-domain overlay plot (model vs data)"
+      - "Create error plot showing difference over time"
+      - "Add legend, labels, and title"
+    auto_actions:
+      - "Generate comparison figure with subplots"
+      - "Plot model output and experimental data on same axes"
+      - "Plot error signal separately"
+    outputs:
+      - "Comparison plot (model vs data overlay)"
+      - "Error time history plot"
+
+  - step: report
+    description: Generate validation report and recommendations
+    question_group:
+      text: How would you like to proceed?
+      header: Next Steps
+      options:
+        - id: accept
+          label: Accept validation
+          description: Model accuracy is acceptable
+        - id: tune
+          label: Tune model parameters
+          description: Adjust parameters to reduce error
+        - id: investigate
+          label: Investigate discrepancies
+          description: Analyze where model differs most
+        - id: rerun
+          label: Run with different data
+          description: Validate against another dataset
+    outputs:
+      - "Error metrics table (RMSE, max error, correlation)"
+      - "Comparison plot (model vs data)"
+      - "Recommendations for model improvement"

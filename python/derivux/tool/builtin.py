@@ -4,13 +4,19 @@ Built-in Tool Definitions - Registers all standard tools in the global registry.
 This module defines and registers:
 - Claude Code built-in tools (Bash, Read, Write, Glob, Grep)
 - MATLAB MCP tools (matlab_execute, matlab_workspace, matlab_plot)
-- Simulink MCP tools (simulink_query, simulink_modify)
+- Simulink MCP tools (simulink_model, simulink_capture, simulink_modify, etc.)
 - File MCP tools (file_read, file_write, file_list, file_mkdir)
 
 Call `register_builtin_tools()` to populate the global Tool registry.
 """
 
 from .registry import Tool
+from .controls_validate import (
+    TOOL_NAME as CONTROLS_VALIDATE_NAME,
+    TOOL_DESCRIPTION as CONTROLS_VALIDATE_DESCRIPTION,
+    TOOL_PARAMETERS as CONTROLS_VALIDATE_PARAMETERS,
+    execute_controls_validate,
+)
 
 
 def register_builtin_tools() -> None:
@@ -270,6 +276,21 @@ def register_builtin_tools() -> None:
         is_read_only=False,
     )
 
+    # =========================================================================
+    # Analysis Tools (pure Python, no MATLAB engine required)
+    # =========================================================================
+
+    Tool.register(
+        CONTROLS_VALIDATE_NAME,
+        description=CONTROLS_VALIDATE_DESCRIPTION,
+        parameters=CONTROLS_VALIDATE_PARAMETERS,
+        execute=execute_controls_validate,
+        is_builtin=False,
+        is_mcp=False,
+        category="analysis",
+        is_read_only=True,
+    )
+
 
 # Tool name constants for convenience (matches existing ToolNames pattern)
 class ToolNames:
@@ -292,14 +313,23 @@ class ToolNames:
     MATLAB_PLOT = "matlab_plot"
 
     # Simulink MCP tools
-    SIMULINK_QUERY = "simulink_query"
+    SIMULINK_MODEL = "simulink_model"
+    SIMULINK_CAPTURE = "simulink_capture"
     SIMULINK_MODIFY = "simulink_modify"
+    SIMULINK_LAYOUT = "simulink_layout"
+    SIMULINK_HIERARCHY = "simulink_hierarchy"
+    SIMULINK_SIMULATE = "simulink_simulate"
+    SIMULINK_QUICKSIM = "simulink_quicksim"
+    SIMULINK_QUERY = "simulink_query"
 
     # File MCP tools
     FILE_READ = "file_read"
     FILE_WRITE = "file_write"
     FILE_LIST = "file_list"
     FILE_MKDIR = "file_mkdir"
+
+    # Analysis tools (pure Python)
+    CONTROLS_VALIDATE = "controls_validate"
 
     @classmethod
     def all_matlab_tools(cls) -> list:
@@ -309,7 +339,16 @@ class ToolNames:
     @classmethod
     def all_simulink_tools(cls) -> list:
         """Get all Simulink-related tool names."""
-        return [cls.SIMULINK_QUERY, cls.SIMULINK_MODIFY]
+        return [
+            cls.SIMULINK_MODEL,
+            cls.SIMULINK_CAPTURE,
+            cls.SIMULINK_MODIFY,
+            cls.SIMULINK_LAYOUT,
+            cls.SIMULINK_HIERARCHY,
+            cls.SIMULINK_SIMULATE,
+            cls.SIMULINK_QUICKSIM,
+            cls.SIMULINK_QUERY,
+        ]
 
     @classmethod
     def all_file_tools(cls) -> list:
@@ -320,12 +359,21 @@ class ToolNames:
         ]
 
     @classmethod
+    def all_analysis_tools(cls) -> list:
+        """Get all analysis tool names."""
+        return [cls.CONTROLS_VALIDATE]
+
+    @classmethod
     def read_only_tools(cls) -> list:
         """Get read-only tool names."""
         return [
             cls.READ, cls.GLOB, cls.GREP,
             cls.FILE_READ, cls.FILE_LIST,
-            cls.MATLAB_WORKSPACE, cls.SIMULINK_QUERY,
+            cls.MATLAB_WORKSPACE,
+            cls.SIMULINK_CAPTURE,  # Only captures images
+            cls.SIMULINK_HIERARCHY,  # Only reads hierarchy
+            cls.SIMULINK_QUERY,  # Read-only model queries
+            cls.CONTROLS_VALIDATE,  # Pure analysis, no side effects
         ]
 
     @classmethod
@@ -334,7 +382,11 @@ class ToolNames:
         return [
             cls.BASH, cls.WRITE,
             cls.MATLAB_EXECUTE, cls.MATLAB_PLOT,
+            cls.SIMULINK_MODEL,  # Can load/close models
             cls.SIMULINK_MODIFY,
+            cls.SIMULINK_LAYOUT,  # Modifies block positions
+            cls.SIMULINK_SIMULATE,  # Runs simulations
+            cls.SIMULINK_QUICKSIM,  # Runs quick simulations
             cls.FILE_WRITE, cls.FILE_MKDIR,
         ]
 
@@ -345,5 +397,6 @@ class ToolNames:
             [cls.BASH, cls.READ, cls.WRITE, cls.GLOB, cls.GREP] +
             cls.all_matlab_tools() +
             cls.all_simulink_tools() +
-            [cls.FILE_READ, cls.FILE_WRITE, cls.FILE_LIST, cls.FILE_MKDIR]
+            [cls.FILE_READ, cls.FILE_WRITE, cls.FILE_LIST, cls.FILE_MKDIR] +
+            cls.all_analysis_tools()
         )

@@ -22,6 +22,7 @@ classdef CredentialStore < handle
     properties (Constant, Access = private)
         PREF_GROUP = 'Derivux'
         PREF_API_KEY = 'encryptedApiKey'
+        PREF_OAUTH_TOKEN = 'encryptedOAuthToken'
         PREF_AUTH_METHOD = 'authMethod'
         CIPHER_ALGORITHM = 'AES'
         KEY_SIZE = 128  % bits
@@ -168,6 +169,110 @@ classdef CredentialStore < handle
             end
         end
 
+        function setOAuthToken(token)
+            %SETOAUTHTOKEN Encrypt and store OAuth token for subscription mode
+            %
+            %   CredentialStore.setOAuthToken(token) encrypts the token and
+            %   stores it in MATLAB preferences.
+
+            if isempty(token)
+                derivux.config.CredentialStore.clearOAuthToken();
+                return;
+            end
+
+            token = char(token);
+
+            try
+                % Encrypt the token
+                encryptedBytes = derivux.config.CredentialStore.encrypt(token);
+
+                % Convert to base64 for storage
+                encoder = java.util.Base64.getEncoder();
+                base64Str = char(encoder.encodeToString(encryptedBytes));
+
+                % Store in preferences
+                setpref(derivux.config.CredentialStore.PREF_GROUP, ...
+                    derivux.config.CredentialStore.PREF_OAUTH_TOKEN, base64Str);
+
+            catch ME
+                error('CredentialStore:EncryptionError', ...
+                    'Failed to encrypt OAuth token: %s', ME.message);
+            end
+        end
+
+        function token = getOAuthToken()
+            %GETOAUTHTOKEN Decrypt and retrieve OAuth token
+            %
+            %   token = CredentialStore.getOAuthToken() returns the decrypted
+            %   OAuth token. Returns empty string if no token is stored.
+            %
+            %   Environment variable CLAUDE_CODE_OAUTH_TOKEN takes precedence.
+
+            token = '';
+
+            % Check environment variable first (takes precedence)
+            envToken = getenv('CLAUDE_CODE_OAUTH_TOKEN');
+            if ~isempty(envToken)
+                token = envToken;
+                return;
+            end
+
+            % Check if token exists in preferences
+            if ~derivux.config.CredentialStore.hasOAuthToken()
+                return;
+            end
+
+            try
+                % Get encrypted token from preferences
+                base64Str = getpref(derivux.config.CredentialStore.PREF_GROUP, ...
+                    derivux.config.CredentialStore.PREF_OAUTH_TOKEN);
+
+                % Decode from base64
+                decoder = java.util.Base64.getDecoder();
+                encryptedBytes = decoder.decode(base64Str);
+
+                % Decrypt
+                token = derivux.config.CredentialStore.decrypt(encryptedBytes);
+
+            catch ME
+                warning('CredentialStore:DecryptionError', ...
+                    'Failed to decrypt OAuth token: %s. Clearing stored token.', ME.message);
+                derivux.config.CredentialStore.clearOAuthToken();
+                token = '';
+            end
+        end
+
+        function clearOAuthToken()
+            %CLEAROAUTHTOKEN Remove stored OAuth token
+            %
+            %   CredentialStore.clearOAuthToken() removes the encrypted OAuth
+            %   token from MATLAB preferences.
+
+            if ispref(derivux.config.CredentialStore.PREF_GROUP, ...
+                    derivux.config.CredentialStore.PREF_OAUTH_TOKEN)
+                rmpref(derivux.config.CredentialStore.PREF_GROUP, ...
+                    derivux.config.CredentialStore.PREF_OAUTH_TOKEN);
+            end
+        end
+
+        function exists = hasOAuthToken()
+            %HASOAUTHTOKEN Check if OAuth token is stored or available via env var
+            %
+            %   exists = CredentialStore.hasOAuthToken() returns true if an OAuth
+            %   token is available (either stored or via environment variable).
+
+            % Check environment variable first
+            envToken = getenv('CLAUDE_CODE_OAUTH_TOKEN');
+            if ~isempty(envToken)
+                exists = true;
+                return;
+            end
+
+            % Check preferences
+            exists = ispref(derivux.config.CredentialStore.PREF_GROUP, ...
+                derivux.config.CredentialStore.PREF_OAUTH_TOKEN);
+        end
+
         function valid = validateApiKey(apiKey)
             %VALIDATEAPIKEY Check if API key has valid format
             %
@@ -189,6 +294,9 @@ classdef CredentialStore < handle
             %       - hasApiKey: true if API key is available
             %       - apiKeySource: 'stored', 'env', or 'none'
             %       - apiKeyMasked: Masked version of key (last 4 chars)
+            %       - hasOAuthToken: true if OAuth token is available
+            %       - oauthTokenSource: 'stored', 'env', or 'none'
+            %       - oauthTokenMasked: Masked version of token
 
             info = struct();
             info.authMethod = derivux.config.CredentialStore.getAuthMethod();
@@ -207,6 +315,22 @@ classdef CredentialStore < handle
             else
                 info.apiKeySource = 'none';
                 info.apiKeyMasked = '';
+            end
+
+            % Determine OAuth token status
+            info.hasOAuthToken = derivux.config.CredentialStore.hasOAuthToken();
+            envToken = getenv('CLAUDE_CODE_OAUTH_TOKEN');
+            if ~isempty(envToken)
+                info.oauthTokenSource = 'env';
+                info.oauthTokenMasked = derivux.config.CredentialStore.maskOAuthToken(envToken);
+            elseif ispref(derivux.config.CredentialStore.PREF_GROUP, ...
+                    derivux.config.CredentialStore.PREF_OAUTH_TOKEN)
+                info.oauthTokenSource = 'stored';
+                token = derivux.config.CredentialStore.getOAuthToken();
+                info.oauthTokenMasked = derivux.config.CredentialStore.maskOAuthToken(token);
+            else
+                info.oauthTokenSource = 'none';
+                info.oauthTokenMasked = '';
             end
         end
     end
@@ -290,6 +414,26 @@ classdef CredentialStore < handle
             if length(apiKey) > 20
                 prefix = apiKey(1:min(13, length(apiKey)));  % 'sk-ant-api03-'
                 suffix = apiKey(end-3:end);  % Last 4 chars
+                masked = [prefix, '****', suffix];
+            else
+                masked = '****';
+            end
+        end
+
+        function masked = maskOAuthToken(token)
+            %MASKOAUTHTOKEN Create masked version of OAuth token for display
+            %
+            %   Shows first 8 and last 4 characters: oauth_to****5678
+
+            token = char(token);
+            if isempty(token)
+                masked = '';
+                return;
+            end
+
+            if length(token) > 20
+                prefix = token(1:min(8, length(token)));
+                suffix = token(end-3:end);
                 masked = [prefix, '****', suffix];
             else
                 masked = '****';

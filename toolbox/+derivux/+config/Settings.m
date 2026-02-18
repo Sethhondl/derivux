@@ -23,7 +23,7 @@ classdef Settings < handle
         allowDestructiveOps = false         % Allow delete, rmdir, etc.
 
         % Claude Settings
-        model = 'claude-sonnet-4-5'  % Claude model ID (alias)
+        model = 'claude-opus-4-6'  % Claude model ID (alias)
         claudePath = 'claude'               % Path to Claude CLI
         defaultAllowedTools = {'Edit', 'Write', 'Read', 'Bash', 'Glob', 'Grep'}
 
@@ -41,6 +41,9 @@ classdef Settings < handle
 
         % Display Settings
         headlessMode = true                 % Suppress figure/model pop-up windows
+
+        % Extended Context
+        extendedContext = false              % Enable 1M token context window (beta)
 
         % Timeout Settings
         maxPollingDuration = 86400          % Max total polling duration in seconds (24 hours - effectively no timeout)
@@ -60,18 +63,19 @@ classdef Settings < handle
     properties (Constant, Access = private)
         SETTINGS_FILE = 'derivux_settings.json'
         VALID_MODELS = {...
+            'claude-opus-4-6', ...
             'claude-sonnet-4-5', ...
-            'claude-opus-4-5', ...
             'claude-haiku-4-5'}
     end
 
     methods
         function set.model(obj, value)
             %SET.MODEL Validate and set model property
-            if ~ismember(value, obj.VALID_MODELS)
+            %   Accepts any model ID starting with 'claude-' so the Python
+            %   registry remains the single source of truth for valid models.
+            if ~startsWith(value, 'claude-')
                 error('Settings:InvalidModel', ...
-                    'Invalid model: %s. Valid models are: %s', ...
-                    value, strjoin(obj.VALID_MODELS, ', '));
+                    'Model ID must start with "claude-": %s', value);
             end
             obj.model = value;
         end
@@ -232,13 +236,13 @@ classdef Settings < handle
             %   Old format: claude-sonnet-4-5-20250514
             %   New format: claude-sonnet-4-5 (alias)
 
-            % Map of old IDs to aliases
+            % Map of old IDs to current aliases
             migrations = containers.Map(...
                 {'claude-sonnet-4-5-20250514', 'claude-sonnet-4-5-20250929', ...
-                 'claude-opus-4-5-20250514', 'claude-opus-4-5-20251101', ...
+                 'claude-opus-4-5', 'claude-opus-4-5-20250514', 'claude-opus-4-5-20251101', ...
                  'claude-haiku-4-5-20250514', 'claude-haiku-4-5-20251001'}, ...
                 {'claude-sonnet-4-5', 'claude-sonnet-4-5', ...
-                 'claude-opus-4-5', 'claude-opus-4-5', ...
+                 'claude-opus-4-6', 'claude-opus-4-6', 'claude-opus-4-6', ...
                  'claude-haiku-4-5', 'claude-haiku-4-5'});
 
             if migrations.isKey(modelId)

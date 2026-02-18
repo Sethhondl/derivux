@@ -17,6 +17,7 @@ classdef CodeExecutor < handle
         RequireApproval = false         % Require user approval for all code
         LogExecutions = true            % Log all executions
         BypassMode = false              % DANGEROUS: Skip all validation when true
+        HeadlessMode = true             % Suppress figure pop-ups during execution
     end
 
     properties (Constant, Access = private)
@@ -287,13 +288,20 @@ classdef CodeExecutor < handle
             %
             %   Flow:
             %   1. Create unique temp variable name
-            %   2. assignin() to put code string in target workspace
-            %   3. evalin() to evaluate the temp variable's content
-            %   4. Clean up the temp variable
+            %   2. Save and suppress figure visibility if headless
+            %   3. assignin() to put code string in target workspace
+            %   4. evalin() to evaluate the temp variable's content
+            %   5. Clean up temp variable and restore visibility
 
             % Generate unique temp variable name to avoid collisions
             % MATLAB variable names must start with a letter (not underscore)
             tempVar = ['derivux_code_' num2str(randi(1e9))];
+
+            % Save and suppress figure visibility if headless
+            if obj.HeadlessMode
+                prevVisible = get(0, 'DefaultFigureVisible');
+                set(0, 'DefaultFigureVisible', 'off');
+            end
 
             try
                 % Assign the code string to temp variable in target workspace
@@ -314,7 +322,15 @@ classdef CodeExecutor < handle
                 catch
                     % Ignore cleanup errors
                 end
+                if obj.HeadlessMode
+                    set(0, 'DefaultFigureVisible', prevVisible);
+                end
                 rethrow(ME);
+            end
+
+            % Restore visibility
+            if obj.HeadlessMode
+                set(0, 'DefaultFigureVisible', prevVisible);
             end
 
             % Clean up result (remove leading/trailing whitespace)

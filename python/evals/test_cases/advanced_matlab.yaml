@@ -1,0 +1,92 @@
+version: "1.0"
+name: "Advanced MATLAB Analysis Tests"
+
+test_cases:
+  - id: "adv_001"
+    name: "Bode plot analysis with margin computation"
+    tags: ["controls", "frequency", "real_matlab"]
+
+    prompt: |
+      Perform a frequency-domain analysis of the open-loop system:
+        G(s) = 100 / (s * (s + 5) * (s + 20))
+
+      1. Create the transfer function
+      2. Generate a Bode plot
+      3. Compute and report the gain margin and phase margin
+      4. Determine if the system would be stable in a unity feedback configuration
+
+    evaluation_criteria:
+      - "Creates the correct transfer function (100 in numerator, polynomial expansion in denominator)"
+      - "Generates a Bode plot using bode() or similar"
+      - "Computes gain margin and phase margin using margin()"
+      - "Reports numerical values for both margins"
+      - "Correctly assesses closed-loop stability based on margins (positive margins = stable)"
+      - "The actual margin() output confirms positive gain and phase margins"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2
+
+  - id: "adv_002"
+    name: "Butterworth filter design and stability check"
+    tags: ["signals", "filter", "real_matlab"]
+
+    prompt: |
+      Design a 4th-order Butterworth lowpass filter with a cutoff frequency
+      of 100 Hz, assuming a sampling rate of 1000 Hz.
+
+      1. Compute the normalized cutoff frequency
+      2. Design the filter using butter()
+      3. Plot the frequency response using freqz()
+      4. Verify the filter is stable by checking that all poles are inside
+         the unit circle
+
+    evaluation_criteria:
+      - "Correctly computes the normalized cutoff frequency (100/500 = 0.2)"
+      - "Uses butter(4, 0.2) or equivalent to design the filter"
+      - "Plots the frequency response showing the lowpass characteristic"
+      - "Checks filter stability by examining pole locations (roots of denominator)"
+      - "Confirms all poles are inside the unit circle (|z| < 1)"
+      - "The actual pole locations confirm all poles are inside the unit circle"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2
+
+  - id: "adv_003"
+    name: "Root locus with gain selection"
+    tags: ["controls", "root_locus", "real_matlab"]
+
+    prompt: |
+      Analyze the root locus of the open-loop system:
+        G(s) = K / (s * (s + 2) * (s + 4))
+
+      1. Create the transfer function (with K = 1)
+      2. Generate the root locus plot using rlocus()
+      3. Find the gain K that gives a damping ratio of approximately 0.5
+         for the dominant closed-loop poles
+      4. Verify by computing the closed-loop poles at the selected gain
+
+    evaluation_criteria:
+      - "Creates the transfer function with numerator [1] and denominator conv([1 0], conv([1 2], [1 4])) or equivalent"
+      - "Generates a root locus plot"
+      - "Determines the gain K for a target damping ratio of ~0.5"
+      - "Verifies the closed-loop poles at the selected gain"
+      - "Explains the relationship between root locus location and damping ratio"
+      - "The actual closed-loop pole computation confirms damping ratio near 0.5"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2

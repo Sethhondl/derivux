@@ -15,5 +15,26 @@ Configuration precedence (low → high):
 
 from .loader import ConfigLoader, load_config
 from .markdown import MarkdownParser, AgentDefinition
+from .models import (
+    ModelInfo,
+    DEFAULT_MODEL_ID,
+    COST_EFFICIENT_MODEL_ID,
+    get_model,
+    get_valid_model_ids,
+    migrate_model_id,
+    get_models_for_ui,
+)
 
-__all__ = ["ConfigLoader", "load_config", "MarkdownParser", "AgentDefinition"]
+__all__ = [
+    "ConfigLoader",
+    "load_config",
+    "MarkdownParser",
+    "AgentDefinition",
+    "ModelInfo",
+    "DEFAULT_MODEL_ID",
+    "COST_EFFICIENT_MODEL_ID",
+    "get_model",
+    "get_valid_model_ids",
+    "migrate_model_id",
+    "get_models_for_ui",
+]

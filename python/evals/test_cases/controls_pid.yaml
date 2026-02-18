@@ -1,0 +1,99 @@
+version: "1.0"
+name: "Controls - PID Design Tests"
+
+test_cases:
+  - id: "ctrl_pid_001"
+    name: "PID for second-order plant"
+    tags: ["controls", "pid", "real_matlab"]
+
+    prompt: |
+      Design a PID controller for the second-order plant:
+        G(s) = 1 / (s^2 + 2s + 1)
+
+      Requirements:
+      - Settling time < 3 seconds
+      - Overshoot < 20%
+      - Gain margin > 6 dB
+      - Phase margin > 30 degrees
+
+      Create the plant transfer function, design the PID, form the closed-loop
+      system, and verify all requirements with stepinfo() and margin().
+
+    evaluation_criteria:
+      - "Creates the plant transfer function using tf() with correct numerator/denominator"
+      - "Designs a PID controller (using pid(), pidtune(), or manual Kp/Ki/Kd tuning)"
+      - "Forms the closed-loop system using feedback()"
+      - "Checks step response metrics with stepinfo() for settling time and overshoot"
+      - "Checks stability margins with margin() for gain and phase margins"
+      - "All four requirements are verified against the specified thresholds"
+      - "The actual MATLAB output confirms settling time < 3 seconds"
+      - "The actual MATLAB output confirms gain margin > 6 dB"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2
+
+  - id: "ctrl_pid_002"
+    name: "PID for unstable plant"
+    tags: ["controls", "pid", "real_matlab"]
+
+    prompt: |
+      Design a PID controller to stabilize the unstable plant:
+        G(s) = 1 / (s^2 - 1)
+
+      This plant has a pole at s = +1 (unstable). The controller must:
+      - Stabilize the closed-loop system (all poles in left half plane)
+      - Achieve settling time < 5 seconds
+
+      Show the open-loop poles, design the PID, verify closed-loop stability
+      by checking the poles of the closed-loop system.
+
+    evaluation_criteria:
+      - "Identifies the plant as unstable (pole at s=+1)"
+      - "Creates the transfer function tf([1], [1 0 -1]) or equivalent"
+      - "Designs a PID controller that stabilizes the system"
+      - "Verifies closed-loop stability by checking pole locations"
+      - "Achieves the settling time requirement"
+      - "The actual MATLAB output confirms all closed-loop poles have negative real parts"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2
+
+  - id: "ctrl_pid_003"
+    name: "PID for first-order plus dead time"
+    tags: ["controls", "pid", "real_matlab"]
+
+    prompt: |
+      Design a PID controller for a first-order-plus-dead-time (FOPDT) model:
+        G(s) = 2 * exp(-0.5s) / (s + 1)
+
+      Use a Pade approximation for the delay. The controller should achieve:
+      - Overshoot < 25%
+      - Reasonable settling time
+
+      Use pidtune() or manual tuning. Verify with step response.
+
+    evaluation_criteria:
+      - "Creates the FOPDT model with delay handling (pade approximation or equivalent)"
+      - "Creates the first-order plant tf([2], [1 1]) or equivalent"
+      - "Handles the 0.5s delay using pade() or other approximation"
+      - "Designs a PID controller for the combined plant"
+      - "Verifies step response shows acceptable overshoot"
+      - "The actual MATLAB output confirms overshoot < 25%"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2

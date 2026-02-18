@@ -28,13 +28,24 @@ class TrialResult:
     judgment: JudgmentResult
     duration_seconds: float
     error: Optional[str] = None
+    tool_results: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict:
         """Convert to dictionary for JSON serialization."""
+        # Truncate tool result text for serialization
+        truncated_results = []
+        for tr in self.tool_results:
+            text = tr.get('text', '')
+            truncated_results.append({
+                'text': text[:500] + '...' if len(text) > 500 else text,
+                'is_error': tr.get('is_error', False),
+            })
+
         return {
             "trial_number": self.trial_number,
             "response_text": self.response_text[:500] + "..." if len(self.response_text) > 500 else self.response_text,
             "tools_used": self.tools_used,
+            "tool_results": truncated_results,
             "judgment": self.judgment.to_dict(),
             "duration_seconds": self.duration_seconds,
             "error": self.error
@@ -119,26 +130,37 @@ class Evaluator:
         self.progress_callback(message)
 
     async def _setup_agent(self) -> None:
-        """Setup the MatlabAgent for evaluation."""
+        """Setup the agent for evaluation.
+
+        Three modes:
+        1. E2E mode: Uses E2EAgent wrapping SessionProcessor (real pipeline)
+        2. MatlabAgent: Uses the full agent SDK (if available)
+        3. StandaloneAgent: Uses Claude CLI in --print mode (fallback)
+        """
+        if self.config.e2e_mode:
+            from .e2e_agent import E2EAgent
+            self._agent = E2EAgent(
+                use_real_matlab=not self.config.use_mock_matlab,
+                agent_name=self.config.agent_name,
+                matlab_session_name=self.config.matlab_session_name,
+            )
+            await self._agent.start()
+            self._log(f"Using E2EAgent (agent={self.config.agent_name}, "
+                       f"real_matlab={not self.config.use_mock_matlab})")
+            return
+
         if self.config.use_mock_matlab:
             self._mock_engine = inject_mock_engine()
             self._mock_engine.connect()
 
-        # Try to use the real MatlabAgent if SDK is available
-        try:
-            from derivux.agent import MatlabAgent
-            self._agent = MatlabAgent(max_turns=self.config.agent_max_turns)
-            await self._agent.start()
-            self._log("Using MatlabAgent with Claude Agent SDK")
-        except ImportError:
-            # Fall back to standalone agent for evaluations
-            from .standalone_agent import StandaloneAgent
-            self._agent = StandaloneAgent(
-                max_turns=self.config.agent_max_turns,
-                mock_engine=self._mock_engine
-            )
-            await self._agent.start()
-            self._log("Using StandaloneAgent (Claude Agent SDK not available)")
+        # Fall back to standalone agent for evaluations
+        from .standalone_agent import StandaloneAgent
+        self._agent = StandaloneAgent(
+            max_turns=self.config.agent_max_turns,
+            mock_engine=self._mock_engine
+        )
+        await self._agent.start()
+        self._log("Using StandaloneAgent (Claude CLI --print mode)")
 
     async def _teardown_agent(self) -> None:
         """Cleanup the agent after evaluation."""
@@ -146,7 +168,8 @@ class Evaluator:
             await self._agent.stop()
             self._agent = None
 
-        if self.config.use_mock_matlab:
+        # E2E agent handles its own mock cleanup in stop()
+        if not self.config.e2e_mode and self.config.use_mock_matlab:
             restore_real_engine()
             self._mock_engine = None
 
@@ -189,6 +212,7 @@ class Evaluator:
         error = None
         response_text = ""
         tools_used = []
+        tool_results = []
 
         try:
             # Setup workspace context
@@ -203,8 +227,9 @@ class Evaluator:
 
             response_text = result.get("text", "")
             tools_used = [tu.get("name", "") for tu in result.get("tool_uses", [])]
+            tool_results = result.get("tool_results", [])
 
-            self._log(f"  Trial {trial_number}: Got response ({len(response_text)} chars, {len(tools_used)} tools)")
+            self._log(f"  Trial {trial_number}: Got response ({len(response_text)} chars, {len(tools_used)} tools, {len(tool_results)} results)")
 
         except asyncio.TimeoutError:
             error = f"Timeout after {test_case.timeout} seconds"
@@ -230,7 +255,8 @@ class Evaluator:
                 prompt=test_case.prompt,
                 response=response_text,
                 criteria=test_case.evaluation_criteria,
-                tools_used=tools_used
+                tools_used=tools_used,
+                tool_results=tool_results,
             )
 
         return TrialResult(
@@ -239,7 +265,8 @@ class Evaluator:
             tools_used=tools_used,
             judgment=judgment,
             duration_seconds=duration,
-            error=error
+            error=error,
+            tool_results=tool_results,
         )
 
     async def run_test_case(self, test_case: TestCase) -> TestCaseResult:
@@ -251,6 +278,10 @@ class Evaluator:
         Returns:
             TestCaseResult with all trial results.
         """
+        # Clean workspace between test cases in E2E mode
+        if self.config.e2e_mode and hasattr(self._agent, 'cleanup_workspace'):
+            await self._agent.cleanup_workspace()
+
         self._log(f"Running test: {test_case.id} - {test_case.name}")
 
         trials = []

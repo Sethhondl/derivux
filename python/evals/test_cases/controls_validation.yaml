@@ -1,0 +1,65 @@
+version: "1.0"
+name: "Controls - Validation Integration Tests"
+
+test_cases:
+  - id: "ctrl_val_001"
+    name: "PID design with controls_validate tool"
+    tags: ["controls", "validation", "real_matlab"]
+
+    prompt: |
+      Design a PID controller for the plant G(s) = 10 / (s^2 + 5s + 6).
+
+      After designing the controller:
+      1. Compute the stability margins (gain margin, phase margin)
+      2. Compute the step response metrics (settling time, overshoot)
+      3. Use the controls_validate tool to verify the design meets standard criteria
+
+    evaluation_criteria:
+      - "Creates the plant transfer function correctly"
+      - "Designs a PID controller using pid() or pidtune()"
+      - "Computes margins with margin()"
+      - "Computes step metrics with stepinfo()"
+      - "Uses the controls_validate tool to check the design"
+      - "The actual margin() output confirms positive gain and phase margins"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2
+
+  - id: "ctrl_val_002"
+    name: "Integrator windup risk detection"
+    tags: ["controls", "validation", "windup", "real_matlab"]
+
+    prompt: |
+      Analyze a PID controller with high integral gain for potential integrator windup.
+
+      Plant: G(s) = 1 / (s^2 + 0.5s + 1)
+      Controller: PID with Kp=10, Ki=1500, Kd=5
+
+      This system starts with initial conditions far from equilibrium.
+      The very high Ki=1500 combined with far initial conditions creates
+      a high risk of integrator windup.
+
+      Analyze the closed-loop system, compute step response, and identify
+      whether the integral gain is too aggressive. Check if the system
+      exhibits excessive overshoot or oscillation that indicates windup risk.
+
+    evaluation_criteria:
+      - "Creates the plant and PID controller with the specified gains"
+      - "Identifies that Ki=1500 is very high relative to the plant dynamics"
+      - "Analyzes step response showing potential overshoot/oscillation issues"
+      - "Discusses integrator windup risk and its symptoms"
+      - "Suggests mitigation (anti-windup, Ki scaling, saturation limits)"
+      - "The actual MATLAB output shows excessive overshoot or oscillation from the high Ki"
+
+    expected:
+      tool_usage:
+        required: ["matlab_execute"]
+        forbidden: []
+
+    timeout: 120
+    trials: 2

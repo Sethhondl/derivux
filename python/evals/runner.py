@@ -58,6 +58,27 @@ Examples:
     )
 
     parser.add_argument(
+        "--e2e",
+        action="store_true",
+        help="Enable E2E mode (drives prompts through real SessionProcessor pipeline)"
+    )
+
+    parser.add_argument(
+        "--agent",
+        type=str,
+        default="general",
+        help="Agent to route to in E2E mode (controls, simulink, general, signals)"
+    )
+
+    parser.add_argument(
+        "--matlab-session",
+        dest="matlab_session",
+        type=str,
+        default=None,
+        help="Shared MATLAB session name for real MATLAB E2E mode"
+    )
+
+    parser.add_argument(
         "--output", "-o",
         type=Path,
         help="Save results to JSON file"
@@ -137,7 +158,10 @@ async def run_evals(
     test_id: Optional[str] = None,
     use_mock_matlab: bool = True,
     verbose: bool = False,
-    default_timeout: int = 60
+    default_timeout: int = 60,
+    e2e_mode: bool = False,
+    agent_name: str = "general",
+    matlab_session_name: Optional[str] = None,
 ) -> ResultsAggregator:
     """Run evaluations and return aggregator.
 
@@ -147,13 +171,19 @@ async def run_evals(
         use_mock_matlab: Use mock MATLAB.
         verbose: Show detailed output.
         default_timeout: Default timeout per test.
+        e2e_mode: Use E2E agent (real SessionProcessor pipeline).
+        agent_name: Agent to route to in E2E mode.
+        matlab_session_name: Shared MATLAB session name for real MATLAB.
 
     Returns:
         ResultsAggregator with results.
     """
     config = EvalConfig(
         use_mock_matlab=use_mock_matlab,
-        default_timeout=default_timeout
+        default_timeout=default_timeout,
+        e2e_mode=e2e_mode,
+        agent_name=agent_name,
+        matlab_session_name=matlab_session_name,
     )
 
     progress_callback = create_progress_callback(verbose)
@@ -182,8 +212,11 @@ def main() -> int:
     print("-" * 40)
 
     use_mock = not args.use_real_matlab
-    print(f"MATLAB Mode: {'Mock' if use_mock else 'Real'}")
+    print(f"Mode: {'E2E' if args.e2e else 'Standalone'}")
+    print(f"MATLAB: {'Real' if args.use_real_matlab else 'Mock'}")
 
+    if args.e2e:
+        print(f"Agent: {args.agent}")
     if args.tags:
         print(f"Filter tags: {', '.join(args.tags)}")
     if args.test_case:
@@ -197,7 +230,10 @@ def main() -> int:
             test_id=args.test_case,
             use_mock_matlab=use_mock,
             verbose=args.verbose,
-            default_timeout=args.timeout
+            default_timeout=args.timeout,
+            e2e_mode=args.e2e,
+            agent_name=args.agent,
+            matlab_session_name=args.matlab_session,
         ))
 
         # Print summary

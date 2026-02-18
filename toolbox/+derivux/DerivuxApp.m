@@ -129,6 +129,20 @@ classdef DerivuxApp < handle
                 end
             end
 
+            % Unshare the MATLAB engine to allow clean re-share on next launch
+            try
+                matlab.engine.unshareEngine();
+                if ~isempty(obj.Logger) && isvalid(obj.Logger)
+                    obj.Logger.debug('DerivuxApp', 'engine_unshared', struct());
+                end
+            catch ME
+                % Engine may not be shared, or unshare may fail - log but continue
+                if ~isempty(obj.Logger) && isvalid(obj.Logger)
+                    obj.Logger.debug('DerivuxApp', 'engine_unshare_skipped', struct(...
+                        'reason', ME.message));
+                end
+            end
+
             % Close figure
             if ~isempty(obj.Figure) && isvalid(obj.Figure)
                 delete(obj.Figure);
@@ -207,10 +221,8 @@ classdef DerivuxApp < handle
             % This allows the Python tools to execute code in the user's workspace
             obj.shareEngineWithRetry();
 
-            % Create Python bridge and configure logging
-            obj.PythonBridge = py.derivux.MatlabBridge();
-
-            % Pass session ID and logging config to Python for correlation
+            % Create Python bridge with logging config so the Python logger
+            % uses MATLAB's session ID from the very first write (no orphaned log file)
             try
                 loggingConfig = py.dict(pyargs(...
                     'session_id', obj.SessionId, ...
@@ -218,10 +230,12 @@ classdef DerivuxApp < handle
                     'level', obj.Settings.logLevel, ...
                     'log_directory', obj.Settings.logDirectory, ...
                     'log_sensitive_data', obj.Settings.logSensitiveData));
-                obj.PythonBridge.configure_logging(loggingConfig);
+                obj.PythonBridge = py.derivux.MatlabBridge(loggingConfig);
             catch ME
-                obj.Logger.warn('DerivuxApp', 'python_logging_config_failed', struct(...
+                obj.Logger.warn('DerivuxApp', 'python_bridge_init_failed', struct(...
                     'error', ME.message));
+                % Fallback: create bridge without logging config (will auto-generate ID)
+                obj.PythonBridge = py.derivux.MatlabBridge();
             end
 
             % Sync agent-based settings from MATLAB to Python

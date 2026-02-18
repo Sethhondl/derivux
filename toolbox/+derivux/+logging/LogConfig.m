@@ -33,6 +33,9 @@ classdef LogConfig < handle
         % Session ID for correlation across components
         SessionId (1,1) string = ""
 
+        % Conversation directory (overrides default log path when set)
+        ConversationDir (1,1) string = ""
+
         % Include stack trace in log entries
         IncludeStackTrace (1,1) logical = false
 
@@ -63,6 +66,15 @@ classdef LogConfig < handle
 
             if obj.CachedLogFilePath ~= ""
                 path = obj.CachedLogFilePath;
+                return;
+            end
+
+            % If a conversation directory is set, log there
+            if obj.ConversationDir ~= ""
+                logDir = char(obj.ConversationDir);
+                if ~isfolder(logDir), mkdir(logDir); end
+                path = fullfile(logDir, 'derivux.log');
+                obj.CachedLogFilePath = path;
                 return;
             end
 
@@ -98,6 +110,7 @@ classdef LogConfig < handle
             obj.MaxFileSize = 10485760;
             obj.MaxFiles = 10;
             obj.SessionId = obj.generateSessionId();
+            obj.ConversationDir = "";
             obj.IncludeStackTrace = false;
             obj.ConsoleOutput = false;
             obj.FlushImmediately = true;

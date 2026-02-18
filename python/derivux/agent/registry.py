@@ -2,16 +2,22 @@
 Agent Registry - Namespace singleton for managing agents.
 
 Agents are loaded from markdown files in .derivux/agents/.
-The registry provides simple routing:
-1. Explicit command (/simulink, /git, etc.)
-2. @mention (@simulink, @architect, etc.)
-3. Default to current primary agent
+The registry provides intelligent routing:
+1. Explicit command (/simulink, /git, /controls, etc.)
+2. @mention (@simulink, @controls, etc.)
+3. Keyword-based domain detection (engineering terms)
+4. Default to current primary agent
 
 Key architectural decision: This module uses STRING-BASED REFERENCES for agents.
 Instead of storing AgentConfig objects in RoutingResult, we store the agent NAME.
 This prevents serialization issues when objects cross the MATLAB/Python boundary.
 
 When you need the full AgentConfig, call Agent.get(name) to look it up.
+
+Keyword-based routing uses engineering term dictionaries to automatically
+detect when a user's query matches a specialized domain (controls, signals,
+mechanics, data). This enables mechanical engineers to get specialist help
+without needing to know which agent to invoke.
 """
 
 import logging
@@ -19,7 +25,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 import traceback
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from .config import AgentConfig, normalize_permissions
 from ..permission import Permission, PermissionState
@@ -41,13 +47,19 @@ class RoutingResult:
     Attributes:
         agent_name: Name of the selected agent (string reference)
         cleaned_message: Message with command/mention stripped
-        routing_type: How the agent was selected (command, mention, default)
+        routing_type: How the agent was selected (command, mention, keyword, default)
         reason: Human-readable explanation
+        keyword_matches: Keywords that matched (for keyword routing), empty tuple if not keyword-based
+        keyword_confidence: Confidence level for keyword match ('high', 'medium', 'low', or '')
+        suggested_agents: Alternative agents that could handle this (for medium confidence)
     """
     agent_name: str
     cleaned_message: str
-    routing_type: str  # 'command', 'mention', 'default', 'fallback'
+    routing_type: str  # 'command', 'mention', 'keyword', 'default', 'fallback'
     reason: str
+    keyword_matches: Tuple[str, ...] = ()  # Matched keywords (empty if not keyword-based)
+    keyword_confidence: str = ""  # 'high', 'medium', 'low', or '' if not keyword-based
+    suggested_agents: Tuple[str, ...] = ()  # Alternative agents for medium confidence
 
     def get_agent(self) -> Optional[AgentConfig]:
         """Look up the full AgentConfig from the registry.
@@ -68,6 +80,15 @@ class RoutingResult:
         store the result: config = routing.agent
         """
         return self.get_agent()
+
+    @property
+    def has_keyword_suggestion(self) -> bool:
+        """Check if this result includes a keyword-based suggestion.
+
+        Returns True when keyword matching found a domain but confidence
+        was medium, meaning the UI should offer the user a choice.
+        """
+        return self.routing_type == "keyword_suggest" and len(self.suggested_agents) > 0
 
 
 class _AgentRegistry:
@@ -403,23 +424,29 @@ class _AgentRegistry:
             "description": next_agent.description if next_agent else ""
         }
 
-    def route(self, message: str) -> RoutingResult:
+    def route(self, message: str, enable_keyword_routing: bool = True) -> RoutingResult:
         """Route a message to the appropriate agent.
 
         Routing priority:
-        1. Explicit command (/simulink, /git, etc.)
-        2. @mention (@simulink, @architect, etc.)
-        3. Default to current primary agent
+        1. Explicit command (/simulink, /git, /controls, etc.)
+        2. @mention (@simulink, @controls, etc.)
+        3. Keyword-based domain detection (if enabled)
+        4. Default to current primary agent
+
+        Keyword routing uses engineering term dictionaries to automatically
+        detect specialized domains. This helps mechanical engineers get
+        expert assistance without needing to know agent names.
 
         Args:
             message: User's message
+            enable_keyword_routing: Whether to use keyword-based routing (default True)
 
         Returns:
             RoutingResult with agent NAME (string reference) and cleaned message
         """
         message = message.strip()
 
-        # 1. Check for explicit command (/simulink, /git, etc.)
+        # 1. Check for explicit command (/simulink, /git, /controls, etc.)
         for command, agent_name in self._commands.items():
             if message.lower().startswith(command.lower()):
                 agent = self._agents.get(agent_name)
@@ -432,7 +459,7 @@ class _AgentRegistry:
                         reason=f"Explicit command: {command}",
                     )
 
-        # 2. Check for @mention (@simulink, @architect, etc.)
+        # 2. Check for @mention (@simulink, @controls, etc.)
         mention_match = re.match(r'^@(\w+)\s*', message)
         if mention_match:
             agent_name = mention_match.group(1)
@@ -446,7 +473,13 @@ class _AgentRegistry:
                     reason=f"@mention: @{agent_name}",
                 )
 
-        # 3. Default to current primary agent
+        # 3. Keyword-based domain detection
+        if enable_keyword_routing:
+            keyword_result = self._route_by_keywords(message)
+            if keyword_result:
+                return keyword_result
+
+        # 4. Default to current primary agent
         agent = self.default()
         if agent:
             return RoutingResult(
@@ -463,6 +496,65 @@ class _AgentRegistry:
             routing_type="fallback",
             reason="No agents loaded, using fallback",
         )
+
+    def _route_by_keywords(self, message: str) -> Optional[RoutingResult]:
+        """Attempt to route based on engineering domain keywords.
+
+        This method analyzes the message for engineering-specific terms
+        and routes to specialized agents (controls, signals, mechanics, data).
+
+        Args:
+            message: User's message
+
+        Returns:
+            RoutingResult if keyword routing applies, None otherwise
+        """
+        try:
+            from .keywords import analyze_keywords, DOMAIN_TO_AGENT
+        except ImportError:
+            logger.debug("Keywords module not available, skipping keyword routing")
+            return None
+
+        result = analyze_keywords(message)
+
+        if result.should_route and result.best_match:
+            # High confidence - route directly to specialist
+            agent_name = result.suggested_agent
+            if agent_name and self._agents.get(agent_name):
+                return RoutingResult(
+                    agent_name=agent_name,
+                    cleaned_message=message,
+                    routing_type="keyword",
+                    reason=f"Keyword match ({result.best_match.score} terms): {', '.join(result.best_match.matches[:3])}",
+                    keyword_matches=result.best_match.matches,
+                    keyword_confidence="high",
+                )
+
+        if result.should_suggest and result.best_match:
+            # Medium confidence - suggest via the routing result
+            # The caller (UI/session) can present this as a Question Group
+            agent_name = result.suggested_agent
+            if agent_name and self._agents.get(agent_name):
+                # Collect all suggested agents from matches
+                suggested = []
+                for match in result.all_matches:
+                    suggested_name = DOMAIN_TO_AGENT.get(match.domain)
+                    if suggested_name and self._agents.get(suggested_name):
+                        suggested.append(suggested_name)
+
+                # Fall back to default agent but indicate suggestion
+                default_agent = self.default()
+                return RoutingResult(
+                    agent_name=default_agent.name if default_agent else "general",
+                    cleaned_message=message,
+                    routing_type="keyword_suggest",
+                    reason=f"Keyword suggestion ({result.best_match.score} terms): {', '.join(result.best_match.matches[:3])}",
+                    keyword_matches=result.best_match.matches,
+                    keyword_confidence="medium",
+                    suggested_agents=tuple(suggested),
+                )
+
+        return None
 
     def get_agent_info(self) -> List[Dict]:
         """Get information about all agents for UI display.

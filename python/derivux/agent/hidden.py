@@ -8,7 +8,7 @@ Hidden agents are not exposed to users but handle important background tasks:
 
 These agents:
 - Have mode='hidden' and don't appear in user-facing lists
-- Use claude-sonnet by default (configurable via model_override)
+- Use the cost-efficient model by default (configurable via model_override)
 - Have restricted tool access (typically read-only)
 - Run automatically when triggered by the system
 
@@ -19,6 +19,7 @@ hidden agents from primary/subagents.
 
 from typing import List, Optional
 
+from ..config.models import COST_EFFICIENT_MODEL_ID
 from .config import AgentConfig, normalize_permissions
 
 
@@ -103,7 +104,7 @@ def create_compaction_agent(max_tokens: int = 2000) -> AgentConfig:
             "Bash": "deny",
         }),
         thinking_budget=0,  # No extended thinking needed
-        model_override="claude-sonnet-4-5",
+        model_override=COST_EFFICIENT_MODEL_ID,
         max_tokens=max_tokens,
     )
 
@@ -125,7 +126,8 @@ def create_title_agent() -> AgentConfig:
             "matlab_execute": "deny",
             "matlab_plot": "deny",
             "matlab_workspace": "deny",
-            "simulink_query": "deny",
+            "simulink_model": "deny",
+            "simulink_capture": "deny",
             "simulink_modify": "deny",
             "file_read": "deny",
             "file_write": "deny",
@@ -136,7 +138,7 @@ def create_title_agent() -> AgentConfig:
             "Bash": "deny",
         }),
         thinking_budget=0,
-        model_override="claude-sonnet-4-5",  # Fast model for simple task
+        model_override=COST_EFFICIENT_MODEL_ID,  # Fast model for simple task
         max_tokens=50,  # Titles are short
     )
 
@@ -164,13 +166,14 @@ def create_summary_agent() -> AgentConfig:
             "Bash": "deny",
             # Allow read operations
             "matlab_workspace": "allow",
-            "simulink_query": "allow",
+            "simulink_model": "allow",  # For model queries
+            "simulink_capture": "allow",  # For screenshots
             "file_read": "allow",
             "file_list": "allow",
             "Read": "allow",
         }),
         thinking_budget=0,
-        model_override="claude-sonnet-4-5",
+        model_override=COST_EFFICIENT_MODEL_ID,
         max_tokens=1000,
     )
 

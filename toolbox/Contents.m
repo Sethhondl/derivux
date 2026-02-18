@@ -41,5 +41,3 @@
 %
 % See also: derivux.launch, derivux.DerivuxApp
 
-% Copyright 2025
-% License: MIT

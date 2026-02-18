@@ -91,7 +91,7 @@ class SimulinkHierarchyTool(Tool):
         ctx: ToolContext
     ) -> ToolResult:
         """Get complete model reference tree."""
-        result = await ctx.engine.eval(f"""
+        result = await ctx.engine.execute(f"""
             function output = getModelHierarchy(modelName, depth, prefix, maxDepth)
                 if nargin < 2, depth = 0; end
                 if nargin < 3, prefix = ''; end
@@ -165,14 +165,16 @@ class SimulinkHierarchyTool(Tool):
 
             output = getModelHierarchy('{model}', 0, '', {max_depth});
             disp(output);
-        """, timeout=60.0)
+        """, capture_figures=False, timeout=60.0)
 
         ctx.report_progress(100, 100, "Complete")
-        return ToolResult.text(result.strip())
+        if not result.success:
+            return ToolResult.error(result.error)
+        return ToolResult.text(result.output.strip())
 
     async def _list_references(self, model: str, ctx: ToolContext) -> ToolResult:
         """List all model references (flat list)."""
-        result = await ctx.engine.eval(f"""
+        result = await ctx.engine.execute(f"""
             try
                 load_system('{model}');
 
@@ -211,14 +213,16 @@ class SimulinkHierarchyTool(Tool):
             catch ME
                 disp(['Error: ' ME.message]);
             end
-        """, timeout=30.0)
+        """, capture_figures=False, timeout=30.0)
 
         ctx.report_progress(100, 100, "Complete")
-        return ToolResult.text(result.strip())
+        if not result.success:
+            return ToolResult.error(result.error)
+        return ToolResult.text(result.output.strip())
 
     async def _get_dependencies(self, model: str, ctx: ToolContext) -> ToolResult:
         """Get model dependencies (files needed to simulate)."""
-        result = await ctx.engine.eval(f"""
+        result = await ctx.engine.execute(f"""
             try
                 load_system('{model}');
 
@@ -290,14 +294,16 @@ class SimulinkHierarchyTool(Tool):
                 output = [output char(10) '_Note: Full dependency analysis requires Simulink Report Generator_'];
                 disp(output);
             end
-        """, timeout=60.0)
+        """, capture_figures=False, timeout=60.0)
 
         ctx.report_progress(100, 100, "Complete")
-        return ToolResult.text(result.strip())
+        if not result.success:
+            return ToolResult.error(result.error)
+        return ToolResult.text(result.output.strip())
 
     async def _get_variants(self, model: str, ctx: ToolContext) -> ToolResult:
         """Get variant configurations in the model."""
-        result = await ctx.engine.eval(f"""
+        result = await ctx.engine.execute(f"""
             try
                 load_system('{model}');
 
@@ -358,7 +364,9 @@ class SimulinkHierarchyTool(Tool):
             catch ME
                 disp(['Error: ' ME.message]);
             end
-        """, timeout=30.0)
+        """, capture_figures=False, timeout=30.0)
 
         ctx.report_progress(100, 100, "Complete")
-        return ToolResult.text(result.strip())
+        if not result.success:
+            return ToolResult.error(result.error)
+        return ToolResult.text(result.output.strip())

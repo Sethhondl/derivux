@@ -208,6 +208,15 @@ class ToolContext:
         """Get current progress info."""
         return self._progress
 
+    @property
+    def engine(self) -> Optional['SubprocessEngineClient']:
+        """Get MATLAB engine client (alias for subprocess_client).
+
+        This property provides a convenient alias for backward compatibility
+        and cleaner code in tools that interact with MATLAB.
+        """
+        return self.subprocess_client
+
 
 class ToolContextBuilder:
     """Builder for creating ToolContext instances.

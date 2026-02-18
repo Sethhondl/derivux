@@ -215,7 +215,8 @@ class SubprocessEngineClient:
         self,
         code: str,
         capture_figures: bool = True,
-        timeout: float = 60.0
+        timeout: float = 60.0,
+        resolution: int = 300
     ) -> ExecutionResult:
         """Execute MATLAB code.
 
@@ -226,6 +227,7 @@ class SubprocessEngineClient:
             code: MATLAB code to execute
             capture_figures: Whether to capture figure images
             timeout: Execution timeout in seconds
+            resolution: Figure capture resolution in DPI (72-600)
 
         Returns:
             ExecutionResult with output and figure references
@@ -239,7 +241,8 @@ class SubprocessEngineClient:
         response = await self._send_request({
             "type": "execute",
             "code": code,
-            "capture_figures": capture_figures
+            "capture_figures": capture_figures,
+            "resolution": resolution
         }, timeout=timeout)
 
         if response is None:

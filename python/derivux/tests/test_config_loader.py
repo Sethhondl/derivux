@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from ..config.loader import ConfigLoader, DerivuxConfig, load_config
+from ..config.models import DEFAULT_MODEL_ID
 
 
 class TestConfigLoader:
@@ -22,7 +23,7 @@ class TestConfigLoader:
             )
             config = loader.load()
 
-            assert config.model == "claude-sonnet-4-5-20250514"
+            assert config.model == DEFAULT_MODEL_ID
             assert config.primary_agent == "build"
             assert config.agents_dir == ".derivux/agents"
             assert config.log_level == "INFO"
@@ -46,7 +47,8 @@ class TestConfigLoader:
             )
             config = loader.load()
 
-            assert config.model == "claude-opus-4-5-20251101"
+            # Legacy ID should be auto-migrated
+            assert config.model == "claude-opus-4-6"
             assert config.log_level == "DEBUG"
             # Default for unset values
             assert config.primary_agent == "build"
@@ -81,8 +83,8 @@ class TestConfigLoader:
             )
             config = loader.load()
 
-            # Model from global, log_level from project
-            assert config.model == "claude-opus-4-5-20251101"
+            # Model from global (migrated), log_level from project
+            assert config.model == "claude-opus-4-6"
             assert config.log_level == "INFO"
 
     def test_environment_variable_override(self):
@@ -149,7 +151,7 @@ class TestConfigLoader:
             # Should not raise, returns defaults
             config = loader.load()
 
-            assert config.model == "claude-sonnet-4-5-20250514"
+            assert config.model == DEFAULT_MODEL_ID
 
 
 class TestDerivuxConfig:
@@ -168,6 +170,69 @@ class TestDerivuxConfig:
         assert d["model"] == "test-model"
         assert d["primary_agent"] == "test"
         assert d["log_level"] == "DEBUG"
+
+
+class TestModelMigration:
+    """Tests for automatic model ID migration in the config loader."""
+
+    def test_opus_4_5_migrates_to_4_6(self):
+        """Config with claude-opus-4-5-20251101 should auto-migrate to claude-opus-4-6."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_dir = Path(tmpdir) / ".derivux"
+            config_dir.mkdir()
+            with open(config_dir / "config.json", "w") as f:
+                json.dump({"model": "claude-opus-4-5-20251101"}, f)
+
+            loader = ConfigLoader(project_root=tmpdir, home_dir=tmpdir)
+            config = loader.load()
+            assert config.model == "claude-opus-4-6"
+
+    def test_opus_alias_migrates(self):
+        """Config with bare claude-opus-4-5 alias should migrate to claude-opus-4-6."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_dir = Path(tmpdir) / ".derivux"
+            config_dir.mkdir()
+            with open(config_dir / "config.json", "w") as f:
+                json.dump({"model": "claude-opus-4-5"}, f)
+
+            loader = ConfigLoader(project_root=tmpdir, home_dir=tmpdir)
+            config = loader.load()
+            assert config.model == "claude-opus-4-6"
+
+    def test_sonnet_date_stamped_migrates(self):
+        """Config with date-stamped sonnet should migrate to alias."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_dir = Path(tmpdir) / ".derivux"
+            config_dir.mkdir()
+            with open(config_dir / "config.json", "w") as f:
+                json.dump({"model": "claude-sonnet-4-5-20250929"}, f)
+
+            loader = ConfigLoader(project_root=tmpdir, home_dir=tmpdir)
+            config = loader.load()
+            assert config.model == "claude-sonnet-4-5"
+
+    def test_canonical_id_unchanged(self):
+        """Config with current canonical ID should remain unchanged."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_dir = Path(tmpdir) / ".derivux"
+            config_dir.mkdir()
+            with open(config_dir / "config.json", "w") as f:
+                json.dump({"model": "claude-opus-4-6"}, f)
+
+            loader = ConfigLoader(project_root=tmpdir, home_dir=tmpdir)
+            config = loader.load()
+            assert config.model == "claude-opus-4-6"
+
+    def test_env_var_model_also_migrates(self):
+        """Model set via DERIVUX_MODEL env var should also be migrated."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["DERIVUX_MODEL"] = "claude-opus-4-5-20251101"
+            try:
+                loader = ConfigLoader(project_root=tmpdir, home_dir=tmpdir)
+                config = loader.load()
+                assert config.model == "claude-opus-4-6"
+            finally:
+                del os.environ["DERIVUX_MODEL"]
 
 
 class TestLoadConfigFunction:
